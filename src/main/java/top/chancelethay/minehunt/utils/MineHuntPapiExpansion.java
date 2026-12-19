@@ -1,7 +1,9 @@
 package top.chancelethay.minehunt.utils;
 
 import me.clip.placeholderapi.expansion.PlaceholderExpansion;
+import org.bukkit.Bukkit;
 import org.bukkit.entity.Player;
+import org.bukkit.plugin.Plugin;
 import org.jetbrains.annotations.NotNull;
 import top.chancelethay.minehunt.game.GameState;
 import top.chancelethay.minehunt.game.PlayerRole;
@@ -21,10 +23,17 @@ import top.chancelethay.minehunt.game.manager.PlayerRoleManager;
  */
 public class MineHuntPapiExpansion extends PlaceholderExpansion {
 
+    private final Plugin plugin;
     private final GameManager gameManager;
     private final PlayerRoleManager roleManager;
 
     public MineHuntPapiExpansion(GameManager gameManager, PlayerRoleManager roleManager) {
+        this(Bukkit.getServer() == null ? null : Bukkit.getPluginManager().getPlugin("MineHunt"),
+                gameManager, roleManager);
+    }
+
+    public MineHuntPapiExpansion(Plugin plugin, GameManager gameManager, PlayerRoleManager roleManager) {
+        this.plugin = plugin;
         this.gameManager = gameManager;
         this.roleManager = roleManager;
     }
@@ -40,8 +49,15 @@ public class MineHuntPapiExpansion extends PlaceholderExpansion {
     }
 
     @Override
+    public @NotNull String getRequiredPlugin() {
+        return "MineHunt";
+    }
+
+    @Override
     public @NotNull String getVersion() {
-        return "1.0.0";
+        var meta = plugin == null ? null : plugin.getPluginMeta();
+        String version = meta == null ? null : meta.getVersion();
+        return version == null || version.isBlank() ? "1.0.0" : version;
     }
 
     @Override

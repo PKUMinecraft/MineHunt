@@ -10,7 +10,13 @@ import top.chancelethay.minehunt.utils.*;
 import top.chancelethay.minehunt.game.listener.*;
 import top.chancelethay.minehunt.game.manager.*;
 
-import java.util.logging.Logger;
+import org.bukkit.configuration.file.YamlConfiguration;
+import top.chancelethay.minehunt.game.GameState;
+
+import java.io.File;
+import java.util.Objects;
+import java.util.function.Consumer;
+import java.util.logging.Level;
 
 /**
  * MineHunt 插件主类
@@ -21,7 +27,8 @@ import java.util.logging.Logger;
 public final class MineHuntPlugin extends JavaPlugin {
 
     // 基础设施
-    private Settings settings;
+    private SettingsProvider settingsProvider;
+    private JoinService joinService;
     private MessageService msg;
     private Tasks tasks;
 
@@ -45,80 +52,73 @@ public final class MineHuntPlugin extends JavaPlugin {
     private PlayerLifecycleListener playerLifecycleListener;
     private MiscListener miscListener;
 
-    /**
-     * 插件启用入口：完成全部装配，启动追踪任务，并在存在 PlaceholderAPI 时注册扩展。
-     * 装配过程中的任何异常都会被捕获并记录，避免半初始化状态污染服务器。
-     */
+    private MineHuntPapiExpansion papiExpansion;
+    private boolean shutDown;
+
     @Override
     public void onEnable() {
+        shutDown = false;
         try {
             loadAll();
-            if (trackingListener != null) trackingListener.start();
-
-            if (getServer().getPluginManager().getPlugin("PlaceholderAPI") != null) {
-                new MineHuntPapiExpansion(gameManager, playerRoleManager).register();
-                getLogger().info("Hooked into PlaceholderAPI.");
-            }
-
             getLogger().info("MineHunt enabled.");
-        } catch (Throwable t) {
-            getLogger().severe("Failed to enable MineHunt: " + t.getMessage());
-            t.printStackTrace();
+        } catch (Throwable failure) {
+            getLogger().log(Level.SEVERE, "MineHunt initialization failed", failure);
+            shutdownAll();
+            getServer().getPluginManager().disablePlugin(this);
         }
     }
 
-    /**
-     * 插件停用入口：逐一停止各服务并持久化统计数据。
-     * 每个清理步骤独立 try/catch，确保单个组件出错不影响其余组件的关闭。
-     */
     @Override
     public void onDisable() {
-        if (trackingListener != null) {
-            try { trackingListener.stop(); } catch (Throwable ignored) {}
-        }
-        if (boardListener != null) {
-            try { boardListener.disable(); } catch (Throwable ignored) {}
-        }
-        if (lobbyListener != null) {
-            try { lobbyListener.disable(); } catch (Throwable ignored) {}
-        }
-        if (lobbyMenuService != null) {
-            try { lobbyMenuService.shutdown(); } catch (Throwable ignored) {}
-        }
-        if (statsService != null) {
-            try { statsService.save(); } catch (Throwable ignored) {}
-        }
-        getLogger().info("MineHunt disabled.");
+        shutdownAll();
     }
 
-    /**
-     * 分步装配所有模块。
-     *
-     * <p>{@code GameManager} 与 {@code PlayerRoleManager} 互相依赖，故先用 {@code null} 占位
-     * 构造，再通过 setter 完成相互注入（步骤 5）。请勿随意调整此处的装配顺序——
-     * 后续步骤依赖前序步骤已完成实例化。
-     */
-    private void loadAll() {
-        final Logger log = getLogger();
+    private void shutdownAll() {
+        if (shutDown) return;
+        shutDown = true;
+        if (lobbyMenuService != null) cleanup("menu", lobbyMenuService::shutdown);
+        if (gameManager != null) cleanup("game", gameManager::shutdown);
+        if (worldManager != null) cleanup("worlds", worldManager::shutdown);
+        if (trackingListener != null) cleanup("tracking", trackingListener::stop);
+        if (boardListener != null) cleanup("scoreboard", boardListener::disable);
+        if (papiExpansion != null) cleanup("PlaceholderAPI", () -> {
+            if (!papiExpansion.unregister()) getLogger().warning("PlaceholderAPI could not unregister MineHunt");
+            papiExpansion = null;
+        });
+        if (lobbyListener != null) cleanup("lobby", lobbyListener::disable);
+        if (tasks != null) cleanup("tasks", tasks::close);
+        if (statsService != null) cleanup("stats", statsService::shutdown);
+    }
 
+    private void cleanup(String component, Runnable action) {
+        try {
+            action.run();
+        } catch (Throwable failure) {
+            getLogger().log(Level.SEVERE, "Failed to stop " + component, failure);
+        }
+    }
+
+    private void loadAll() {
         // 1. 初始化基础配置与工具
-        this.settings = SettingsLoader.load(this);
+        Settings settings = SettingsLoader.load(this);
+        this.settingsProvider = new SettingsProvider(settings);
         this.msg = new MessageService(this, settings.messagesPrefix, settings.localeTag);
         this.tasks = new Tasks(this);
         this.statsService = new StatsService(this, tasks);
 
         // 2. 初始化世界管理并加载必要世界
-        this.worldManager = new GameWorldManager(tasks);
+        getServer().getPluginManager().registerEvents(new AntiSeedCrackListener(settingsProvider), this);
+        this.worldManager = new GameWorldManager(tasks, settingsProvider);
         this.worldManager.ensureWorlds(settings);
 
         // 3. 初始化基础服务
-        this.trackingListener = new TrackingListener(msg, tasks, this, null);
-        this.spawnScatterManager = new SpawnScatterManager(settings, tasks);
+        this.trackingListener = new TrackingListener(msg, tasks, this, null, settingsProvider);
+        this.spawnScatterManager = new SpawnScatterManager(settingsProvider, tasks);
 
         // 4. 构建核心管理器
         // 实例化 GameManager，RoleManager 暂留空
         this.gameManager = new GameManager(
-                settings,
+                settingsProvider,
                 msg,
                 worldManager,
                 tasks,
@@ -128,14 +128,14 @@ public final class MineHuntPlugin extends JavaPlugin {
         );
 
         // 实例化 BoardListener，传入 Tasks
-        this.boardListener = new BoardListener(gameManager, null, tasks, settings);
+        this.boardListener = new BoardListener(gameManager, null, tasks, settingsProvider, msg);
 
         // 实例化 RoleManager，注入所有依赖
         this.playerRoleManager = new PlayerRoleManager(
                 gameManager,
                 boardListener,
                 trackingListener,
-                settings,
+                settingsProvider,
                 msg,
                 tasks
         );
@@ -150,22 +150,23 @@ public final class MineHuntPlugin extends JavaPlugin {
         this.gameManager.setStatsService(statsService);
 
         // 6. 构建上层服务与监听器
+        this.joinService = new JoinService(gameManager, playerRoleManager, msg);
         this.lobbyListener = new LobbyListener(
-                settings,
+                settingsProvider,
                 gameManager,
                 playerRoleManager,
-                tasks
+                tasks, joinService
         );
 
         this.lobbyMenuService = new LobbyMenuService(
                 this,
-                settings,
+                settingsProvider,
                 msg,
                 gameManager,
                 worldManager,
                 playerRoleManager,
                 statsService,
-                tasks
+                tasks, joinService
         );
 
         this.playerLifecycleListener = new PlayerLifecycleListener(
@@ -173,7 +174,7 @@ public final class MineHuntPlugin extends JavaPlugin {
                 msg,
                 lobbyListener,
                 trackingListener,
-                settings,
+                settingsProvider,
                 playerRoleManager,
                 tasks,
                 lobbyMenuService,
@@ -184,62 +185,95 @@ public final class MineHuntPlugin extends JavaPlugin {
         this.gameManager.setLobbyCoordinator(lobbyListener);
         this.gameManager.setLobbyMenuService(lobbyMenuService);
 
-        // 8. 激活服务监听
-        this.lobbyListener.enable();
-        this.boardListener.enable();
+        PluginCommand cmd = Objects.requireNonNull(getCommand("minehunt"), "Missing minehunt command in plugin.yml");
+        commandGuard = new CommandGuard(msg, gameManager, worldManager);
+        mineHuntCommand = new MineHuntCommand(this, msg, settingsProvider, gameManager, worldManager,
+                playerRoleManager, commandGuard, joinService);
+        portalLinkListener = new PortalLinkListener(settingsProvider);
+        miscListener = new MiscListener(gameManager, msg, settingsProvider, playerRoleManager);
 
-        // 9. 注册 Bukkit 接口
-        registerCommands();
-        registerListeners();
-
-        log.info("MineHunt: loadAll completed.");
-    }
-
-    /** 注册 {@code /minehunt} 指令的执行器与 Tab 补全（二者均由 {@link MineHuntCommand} 提供）。 */
-    private void registerCommands() {
-        PluginCommand cmd = getCommand("minehunt");
-        if (cmd == null) {
-            getLogger().severe("Missing command `minehunt` in plugin.yml!");
-            return;
-        }
-
-        this.commandGuard = new CommandGuard(msg, gameManager, worldManager);
-
-        this.mineHuntCommand = new MineHuntCommand(
-                this,
-                msg,
-                settings,
-                gameManager,
-                worldManager,
-                playerRoleManager,
-                commandGuard
-        );
-        cmd.setExecutor(this.mineHuntCommand);
-        cmd.setTabCompleter(this.mineHuntCommand);
-    }
-
-    /** 向 Bukkit 注册全部事件监听器。 */
-    private void registerListeners() {
+        // 所有依赖已就绪，开始接收事件。
         PluginManager pm = getServer().getPluginManager();
+        lobbyListener.enable();
+        boardListener.enable();
+        lobbyMenuService.enable();
+        trackingListener.start();
+        pm.registerEvents(portalLinkListener, this);
+        pm.registerEvents(playerLifecycleListener, this);
+        pm.registerEvents(lobbyMenuService, this);
+        pm.registerEvents(miscListener, this);
+        pm.registerEvents(boardListener, this);
+        cmd.setExecutor(mineHuntCommand);
+        cmd.setTabCompleter(mineHuntCommand);
 
-        this.portalLinkListener = new PortalLinkListener(settings);
-        pm.registerEvents(this.portalLinkListener, this);
-
-        pm.registerEvents(this.playerLifecycleListener, this);
-        pm.registerEvents(this.lobbyMenuService, this);
-
-        this.miscListener = new MiscListener(
-                gameManager,
-                msg,
-                settings,
-                playerRoleManager
-        );
-        pm.registerEvents(this.miscListener, this);
-        pm.registerEvents(new AntiSeedCrackListener(), this);
-        pm.registerEvents(this.boardListener, this);
+        if (pm.isPluginEnabled("PlaceholderAPI")) {
+            var expansion = new MineHuntPapiExpansion(this, gameManager, playerRoleManager);
+            if (expansion.register()) papiExpansion = expansion;
+            else getLogger().warning("PlaceholderAPI declined MineHunt registration.");
+        }
     }
 
-    public Settings getSettings() { return settings; }
+    public boolean reloadAllConfigs(Consumer<String> warningConsumer) {
+        try {
+            Settings candidate = readSettings(warningConsumer);
+            Runnable installLanguage = msg.prepareReload(candidate.messagesPrefix, candidate.localeTag);
+            Runnable installMenu = lobbyMenuService.prepareReload();
+            Settings previous = getSettings();
+            publishSettings(candidate);
+            installLanguage.run();
+            installMenu.run();
+            boardListener.refreshSettings(previous.useExternalTab);
+            return true;
+        } catch (Exception ex) {
+            getLogger().log(Level.WARNING, "MineHunt reload failed", ex);
+            warningConsumer.accept(Objects.toString(ex.getMessage(), ex.getClass().getSimpleName()));
+            return false;
+        }
+    }
+
+    public void reloadSettingsOnly() {
+        try {
+            Settings previous = getSettings();
+            publishSettings(readSettings(getLogger()::warning));
+            boardListener.refreshSettings(previous.useExternalTab);
+        } catch (Exception ex) {
+            throw new IllegalStateException("Cannot reload config.yml", ex);
+        }
+    }
+
+    private Settings readSettings(Consumer<String> warningConsumer) throws java.io.IOException,
+            org.bukkit.configuration.InvalidConfigurationException {
+        YamlConfiguration yaml = new YamlConfiguration();
+        yaml.load(new File(getDataFolder(), "config.yml"));
+        if (yaml.getKeys(false).isEmpty()) throw new IllegalArgumentException("Empty config.yml");
+        Settings old = getSettings();
+        if (gameManager.getState() != GameState.LOBBY
+                && (!old.gameWorld.equals(yaml.getString("game.world", "minehunt_game"))
+                || !old.lobbyWorld.equals(yaml.getString("lobby.world", "world")))) {
+            yaml.set("game.world", old.gameWorld);
+            yaml.set("lobby.world", old.lobbyWorld);
+            String warning = msg.tr("cmd.reload.world_change_ignored");
+            getLogger().warning(warning);
+            warningConsumer.accept(warning);
+        }
+        return SettingsLoader.loadFromConfig(yaml, getLogger());
+    }
+
+    private void publishSettings(Settings next) {
+        Settings old = getSettings();
+        boolean worldsChanged = !old.gameWorld.equals(next.gameWorld) || !old.lobbyWorld.equals(next.lobbyWorld);
+        // WorldInitEvent 需立即看到候选世界名。
+        settingsProvider.update(next);
+        try {
+            if (worldsChanged) worldManager.ensureWorlds(next);
+            reloadConfig();
+        } catch (RuntimeException | Error failure) {
+            settingsProvider.update(old);
+            throw failure;
+        }
+    }
+
+    public Settings getSettings() { return settingsProvider.get(); }
     public GameManager getGameManager() { return gameManager; }
     public PlayerRoleManager getPlayerRoleManager() { return playerRoleManager; }
 }

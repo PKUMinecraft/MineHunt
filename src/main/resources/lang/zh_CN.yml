@@ -6,7 +6,19 @@ autoassign:
 
 cmd:
   status: "&7状态:&b {0} &7| 在线:&b {1} &7| 参赛:&b {2} &7| 锁定:&b {3} &7| 重置中:&b {4}"
+  status.extra: "&7下局准备中 &b{0} &7| 已就绪 &b{1} &7| 进度 &b{2}%"
+  reload:
+    ok: "&a配置和语言文件已重新加载。"
+    fail: "&c重载失败，已保留原配置。原因：{0}"
+    world_change_ignored: "&e当前阶段保留原世界名称，请回到大厅后重新加载。"
+  reset:
+    retrying: "&e正在重试世界重置，请稍候。"
+    not_needed: "&7当前无需重试世界重置。"
   join:
+    failed: "&c无法安全传送，入队失败。"
+    starting_blocked: "&c正在启动本局游戏，暂时无法加入或切换阵营。"
+    already_eliminated: "&c你已被淘汰，本局只能旁观。"
+    forfeit_broadcast: "&e玩家 &f{0} &e已放弃本局，转为旁观。"
     usage: "&e用法: /minehunt join <runner|hunter|spectator>"
     spectator:
       running: "&a你现在是本局游戏的旁观者。"
@@ -16,18 +28,21 @@ cmd:
     ok: "&a你加入了队伍：&b{0}"
   lockroles:
     usage: "&e用法: /minehunt lockroles <on|off>"
-    on: "&a队伍已锁定。"
-    off: "&a队伍已解锁。"
+    "on": "&a队伍已锁定。"
+    "off": "&a队伍已解锁。"
   setlobby:
     usage: "&e用法: /minehunt setlobby"
     no_world: "&c未找到世界：&f{0}"
     must_in_lobby: "&c请先进入大厅世界 &f{0} &c再设置大厅初始位置。"
     ok: "&a大厅初始位置已保存：&b{0} &7(&f{1}&7, &f{2}&7, &f{3}&7)"
   goto:
+    blocked_next: "&c下局预备世界暂不开放。"
+    failed: "&c传送至世界 &f{0} &c失败。"
     usage: "&e用法: /minehunt goto <lobby|game|nether|end|world>"
     no_world: "&c未找到世界：&f{0}"
     ok: "&a已传送至世界：&b{0}"
   help:
+    help: "&e{0} &7- 显示指令帮助"
     header: "&aMineHunt 指令列表："
     start: "&e{0} &7- 开始游戏"
     forcestart: "&e{0} &7- 强制立即开始"
@@ -37,12 +52,16 @@ cmd:
     lock: "&e{0} &7- 锁定或解锁队伍"
     lobby: "&e{0} &7- 将当前位置设为大厅初始位置"
     goto: "&e{0} &7- 传送至指定世界"
+    reload: "&e{0} &7- 重载配置和语言文件"
+    reset: "&e{0} &7- 重试失败的世界重置"
     wait: "&e{0} &7- 延长倒计时90秒"
   wait:
     not_countdown: "&c当前不在倒计时阶段，无法延长。"
     ok: "&a成功延长倒计时！"
 
 compass:
+  unknown_runner: "未知速通者"
+  inventory_full: "&c背包已满，请腾出空位领取指南针。"
   no_last: "&7当前世界未发现速通者，也无最后已知位置记录。"
   locked_nearest: "&a已锁定最近的速通者：&b{0} &7({1}&7)"
   cross_world_last: "&7当前维度无速通者。正在追踪 &b{0} &7的最后已知位置。"
@@ -51,6 +70,8 @@ compass:
     close: "&e较近"
     far: "&a较远"
     very_far: "&7很远"
+    extreme: "&8超远"
+    blocks: "格"
   vertical:
     up: " &7(↑上方)"
     down: " &7(↓下方)"
@@ -66,6 +87,7 @@ game:
   already: "&e游戏正在进行或正在启动中。"
   resetting: "&e地图正在重置中，请稍候..."
   start:
+    failed: "&c开局失败：{0}"
     invalid: "&c暂时无法开始 —— 请检查人数和队伍！"
   starting: "&a游戏将在 &b{0}秒 &a后开始！"
   countdown:
@@ -78,6 +100,7 @@ game:
     reset:
       schedule: "&e将在 &b{0}秒 &e后重置地图并返回大厅..."
   reset:
+    failed: "&c世界重置失败（{0}），请管理员检查日志并使用 /minehunt reset 重试。"
     done: "&a世界重置完成！欢迎回到大厅。"
   rejoin:
     grace: "&a欢迎回来！你的掉线保护时间还剩 &b{0}秒&a。"
@@ -89,7 +112,7 @@ game:
     invulnerable_expired: "&c无敌时间已结束！"
 
 guard:
-  no:
+  "no":
     perm: "&c你没有权限执行此操作。"
   only:
     player: "&c此指令仅限玩家使用。"
@@ -112,16 +135,18 @@ menu:
   disabled: "&c菜单当前不可用。"
   cooldown: "&c请等待 &f{0}秒 &c后再打开。"
   locked:
-    true: "&c已锁定"
-    false: "&a未锁定"
+    enabled: "&c已锁定"
+    disabled: "&a未锁定"
   state:
+    starting: "&6启动中"
+    reset_failed: "&c重置失败"
     waiting: "&a等待中"
     running: "&c游戏中"
     ending: "&7结束中"
     resetting: "&e重置中"
   latejoin:
-    true: "&a允许"
-    false: "&c不允许"
+    enabled: "&a允许"
+    disabled: "&c不允许"
   mode:
     unknown: "&7未知"
     peaceful: "&a和平"
@@ -211,15 +236,51 @@ rules:
     - "&e&l⚠ 特色规则说明 ⚠"
     - "&7- &c  床/重生锚爆炸伤害 &f降低70% &7"
     - "&7- &c  岩浆直接接触伤害 &f降低30% &7"
-    - "&7- &b  世界边界 &f半径为 5760格 &7"
+    - "&7- &b  世界边界半径 &f{0} 格"
     - "&7- &6  猪灵以物易物 &f获得末影珍珠的概率上调 &7"
     - "&e祝游戏愉快！"
 
 spec:
   rejoin:
     spectator: "&e你正在旁观本局游戏。"
+  hunter:
+    death: "&c猎人 &f{0} &c已被淘汰。"
   quit:
-    runner: "&e速通者 &f{0} &e已离开 (掉线保护计时开始)。"
-    hunter: "&e猎人 &f{0} &e已离开 (掉线保护计时开始)。"
+    runner: "&e速通者 &f{0} &e已断线（剩余宽限 &f{1} &e秒）。"
+    hunter: "&e猎人 &f{0} &e已断线（剩余宽限 &f{1} &e秒）。"
   runner:
     death: "&c速通者 &f{0} &c已被淘汰，现转为旁观。"
+
+role:
+  runner: "速通者"
+  hunter: "猎人"
+  spectator: "旁观者"
+  lobby: "大厅"
+
+player:
+  unknown_name: "未知玩家"
+
+board:
+  title: "&aMineHunt"
+  header:
+    hunter: "&c猎人"
+    runner: "&a速通者"
+  empty: "&8 （无）"
+  more_suffix: " 等 {0} 人"
+  spectator_count: "&7旁观人数 &f{0}"
+  state:
+    lobby: "&e状态：大厅"
+    countdown: "&6状态：倒计时"
+    starting: "&6状态：启动中"
+    running: "&c状态：进行中"
+    ended: "&d状态：结算"
+    resetting: "&b状态：重置中"
+    reset_failed: "&c状态：重置失败"
+  time:
+    lobby: "&f等待玩家加入…"
+    countdown: "&f距离开始还有 {0} 秒"
+    starting: "&f正在准备出生点…"
+    running: "&f已用时间 {0}"
+    ended: "&f赛后参观中"
+    resetting: "&f正在重置地图…"
+    reset_failed: "&f等待管理员重试"

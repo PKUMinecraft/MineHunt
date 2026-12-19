@@ -7,7 +7,9 @@ import org.bukkit.event.player.*;
 import org.bukkit.event.entity.*;
 import org.bukkit.event.weather.WeatherChangeEvent;
 
-import top.chancelethay.minehunt.utils.Settings;
+import org.bukkit.event.world.WorldLoadEvent;
+import top.chancelethay.minehunt.utils.SettingsProvider;
+import top.chancelethay.minehunt.game.manager.JoinService;
 import top.chancelethay.minehunt.game.GameState;
 import top.chancelethay.minehunt.game.PlayerRole;
 import top.chancelethay.minehunt.game.manager.GameManager;
@@ -21,59 +23,45 @@ import java.util.UUID;
  *
  * <p>两类职责：
  * <ul>
- *   <li>大厅世界保护——锁定时间/天气、禁止刷怪、取消 PVP 与摔落/虚空伤害、掉入虚空自动拉回出生点；</li>
+ *   <li>大厅世界保护——锁定时间/天气、禁止刷怪、取消全部玩家伤害、掉入虚空自动拉回出生点；</li>
  *   <li>玩家入场分配——按需把大厅玩家自动均衡分配到两队，并在人数/队伍变化时通知 {@link GameManager} 触发自动开局判定。</li>
  * </ul>
  */
 public final class LobbyListener implements Listener {
 
-    private Settings settings;
+    private final SettingsProvider settingsProvider;
     private final GameManager gameManager;
     private final PlayerRoleManager playerRoleManager;
     private final Tasks tasks;
 
-    private boolean autoAssignEnabled;
+    private final JoinService joins;
 
-    private World LobbyWorldName;
-
-    public LobbyListener(Settings settings,
-                         GameManager gameManager,
-                         PlayerRoleManager playerRoleManager,
-                         Tasks tasks) {
-        this.settings = settings;
+    public LobbyListener(SettingsProvider settingsProvider, GameManager gameManager,
+                         PlayerRoleManager playerRoleManager, Tasks tasks, JoinService joins) {
+        this.settingsProvider = settingsProvider;
         this.gameManager = gameManager;
         this.playerRoleManager = playerRoleManager;
         this.tasks = tasks;
-        this.autoAssignEnabled = settings.autoAssignOnJoin;
+        this.joins = joins;
     }
 
     public void enable() {
         Bukkit.getPluginManager().registerEvents(this, tasks.getPlugin());
-        this.LobbyWorldName = Bukkit.getWorld(settings.lobbyWorld);
-
-        if (LobbyWorldName != null) {
-            applyLobbyRules(LobbyWorldName);
-        }
+        World lobby = Bukkit.getWorld(settingsProvider.get().lobbyWorld);
+        if (lobby != null) applyLobbyRules(lobby);
     }
 
     public void disable() {
+        HandlerList.unregisterAll(this);
     }
 
-    /* ========================================================================================
-     * 大厅判定与保护
-     * ======================================================================================== */
-
     private boolean isLobby(World w) {
-        if (w == null) return false;
-        if (LobbyWorldName != null) {
-            return w == LobbyWorldName;
-        }
+        return w != null && w.getName().equals(settingsProvider.get().lobbyWorld);
+    }
 
-        if (w.getName().equals(settings.lobbyWorld)) {
-            LobbyWorldName = w;
-            return true;
-        }
-        return false;
+    @EventHandler
+    public void onWorldLoad(WorldLoadEvent e) {
+        if (isLobby(e.getWorld())) applyLobbyRules(e.getWorld());
     }
 
     /** 给大厅世界套用一组“静态展厅”式游戏规则：固定为白天、无天气、不刷怪、无火焰蔓延与生物破坏。 */
@@ -92,7 +80,9 @@ public final class LobbyListener implements Listener {
 
             w.setGameRule(GameRules.FIRE_SPREAD_RADIUS_AROUND_PLAYER, 0);
             w.setGameRule(GameRules.MOB_GRIEFING, false);
-        } catch (Throwable ignored) {}
+        } catch (RuntimeException ex) {
+            tasks.getPlugin().getLogger().log(java.util.logging.Level.WARNING, "Lobby rule setup failed", ex);
+        }
     }
 
     @EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = true)
@@ -100,23 +90,8 @@ public final class LobbyListener implements Listener {
         if (!(e.getEntity() instanceof Player p)) return;
         if (!isLobby(p.getWorld())) return;
 
-        if (e.getCause() == EntityDamageEvent.DamageCause.FALL) {
-            e.setCancelled(true);
-            return;
-        }
-
-        if (e.getCause() == EntityDamageEvent.DamageCause.VOID) {
-            e.setCancelled(true);
-            teleportToLobbySpawn(p);
-        }
-    }
-
-    @EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = true)
-    public void onLobbyPVP(EntityDamageByEntityEvent e) {
-        if (!(e.getEntity() instanceof Player target)) return;
-        if (isLobby(target.getWorld())) {
-            e.setCancelled(true);
-        }
+        e.setCancelled(true);
+        if (e.getCause() == EntityDamageEvent.DamageCause.VOID) teleportToLobbySpawn(p);
     }
 
     @EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = true)
@@ -138,7 +113,7 @@ public final class LobbyListener implements Listener {
     @EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = true)
     public void onLobbyVoidFall(PlayerMoveEvent e) {
         if (e.getTo() == null) return;
-        if (e.getTo().getBlockY() >= -10) return;
+        if (e.getTo().getBlockY() >= settingsProvider.get().lobbyVoidRescueY) return;
         Player p = e.getPlayer();
 
         if (!isLobby(p.getWorld())) return;
@@ -156,87 +131,23 @@ public final class LobbyListener implements Listener {
     }
 
     private void teleportToLobbySpawn(Player p) {
-        World lobby = (LobbyWorldName != null) ? LobbyWorldName : Bukkit.getWorld(settings.lobbyWorld);
-        if (lobby != null) {
-            p.teleport(settings.getLobbySpawn(lobby));
-            p.setFallDistance(0);
-        }
+        playerRoleManager.safeTeleport(p, settingsProvider.get().getLobbySpawn(p.getWorld()));
     }
 
-    /* ========================================================================================
-     * 自动分配逻辑
-     * ======================================================================================== */
-
-    /**
-     * 玩家入场时的单人分配：仅在大厅/倒计时阶段生效；旁观者保持不变；
-     * 关闭自动分配时置为大厅身份，否则按 {@link PlayerRoleManager#pickBalancedRole()} 均衡入队。
-     */
-    public void assignOnJoin(UUID playerId) {
-        if (playerId == null) return;
-
-        Player p = Bukkit.getPlayer(playerId);
-        if (p == null) return;
-
-        GameState st = gameManager.getState();
-        if (st != GameState.LOBBY && st != GameState.COUNTDOWN) {
-            return;
-        }
-
-        PlayerRole current = playerRoleManager.getRole(playerId);
-        if (current == PlayerRole.SPECTATOR) {
-            return;
-        }
-
-        if (!autoAssignEnabled) {
-            playerRoleManager.setRole(p, PlayerRole.LOBBY);
-            return;
-        }
-
-        PlayerRole balanced = playerRoleManager.pickBalancedRole();
-        playerRoleManager.setRole(p, balanced);
+    public void assignOnJoin(UUID id) {
+        Player p = Bukkit.getPlayer(id);
+        GameState state = gameManager.getState();
+        if (p == null || (state != GameState.LOBBY && state != GameState.COUNTDOWN)
+                || playerRoleManager.getRole(id) != PlayerRole.LOBBY
+                || !settingsProvider.get().autoAssignOnJoin || !p.hasPermission("minehunt.play")) return;
+        joins.join(p, null);
     }
 
-    /** 对大厅内所有未入队玩家批量执行均衡分配（旁观者除外），完成后刷新记分板并触发开局判定。 */
     public void autoAssignAllLobbyPlayers() {
         if (gameManager.getState() != GameState.LOBBY) return;
-
-        java.util.Collection<? extends Player> online = Bukkit.getOnlinePlayers();
-        for (Player p : online) {
-            UUID id = p.getUniqueId();
-            PlayerRole cur = playerRoleManager.getRole(id);
-
-            if (cur == PlayerRole.SPECTATOR) {
-                playerRoleManager.setRole(p, PlayerRole.SPECTATOR, false);
-                continue;
-            }
-
-            if (cur != PlayerRole.RUNNER && cur != PlayerRole.HUNTER) {
-                if (autoAssignEnabled) {
-                    PlayerRole assigned = playerRoleManager.pickBalancedRole();
-                    playerRoleManager.setRole(p, assigned, false);
-                } else {
-                    playerRoleManager.setRole(p, PlayerRole.LOBBY, false);
-                }
-            }
+        for (Player p : Bukkit.getOnlinePlayers()) {
+            if (isLobby(p.getWorld()) && p.hasPermission("minehunt.play")) assignOnJoin(p.getUniqueId());
         }
-
         playerRoleManager.refreshBoard();
-
-        gameManager.onTeamsChanged();
-        gameManager.onOnlineCountChanged(online.size());
-    }
-
-    @EventHandler
-    public void onQuit(PlayerQuitEvent e) {
-        tasks.run(() -> {
-            gameManager.onTeamsChanged();
-            gameManager.onOnlineCountChanged(Bukkit.getOnlinePlayers().size());
-        });
-    }
-
-    public void setSettings(Settings newSettings) {
-        this.settings = newSettings;
-        this.autoAssignEnabled = newSettings.autoAssignOnJoin;
-        this.LobbyWorldName = Bukkit.getWorld(settings.lobbyWorld);
     }
 }

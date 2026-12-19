@@ -1,8 +1,13 @@
 package top.chancelethay.minehunt.game.listener;
 
 import org.bukkit.*;
+import top.chancelethay.minehunt.utils.SettingsProvider;
 import org.bukkit.entity.Player;
-import org.bukkit.event.Event.Result;
+import org.bukkit.event.EventPriority;
+import org.bukkit.event.HandlerList;
+import org.bukkit.event.inventory.*;
+import org.bukkit.event.player.PlayerInteractEntityEvent;
+import org.bukkit.event.player.PlayerPortalEvent;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.Listener;
 import org.bukkit.event.block.Action;
@@ -12,11 +17,9 @@ import org.bukkit.event.player.PlayerTeleportEvent;
 import org.bukkit.inventory.EquipmentSlot;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.meta.CompassMeta;
-import org.bukkit.inventory.meta.ItemMeta;
 import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.plugin.Plugin;
-import org.bukkit.NamespacedKey;
-import org.jetbrains.annotations.Nullable;
+
 import top.chancelethay.minehunt.game.GameState;
 import top.chancelethay.minehunt.game.PlayerRole;
 import top.chancelethay.minehunt.game.manager.GameManager;
@@ -35,22 +38,32 @@ public final class TrackingListener implements Listener {
 
     private final MessageService msg;
     private final Tasks tasks;
-    private final NamespacedKey hunterCompassKey;
+    private final NamespacedKey hunterCompassKey, ownerKey, roundKey;
 
     private PlayerRoleManager playerRoleManager;
     private GameManager gameManager;
 
-    private final Map<UUID, Location> lastKnownByRunner = new HashMap<>();
+    private final Map<UUID, Map<UUID, Location>> lastKnownByRunnerAndWorld = new HashMap<>();
+    private record Departure(Location from, UUID destination) {}
+    private final Map<UUID, Departure> pendingDepartures = new HashMap<>();
     private final Map<UUID, Long> clickCooldown = new HashMap<>();
-    private static final long CLICK_COOLDOWN_MS = 150L;
+    private final SettingsProvider settingsProvider;
+
+    public void onPlayerQuit(UUID playerId) {
+        clickCooldown.remove(playerId);
+        pendingDepartures.remove(playerId);
+    }
 
     public TrackingListener(MessageService msg,
                             Tasks tasks,
                             Plugin plugin,
-                            GameManager gameManager) {
+                            GameManager gameManager, SettingsProvider settingsProvider) {
+        this.settingsProvider = settingsProvider;
         this.msg = msg;
         this.tasks = tasks;
         this.gameManager = gameManager;
+        ownerKey = new NamespacedKey(plugin, "owner_uuid");
+        roundKey = new NamespacedKey(plugin, "round_id");
         this.hunterCompassKey = new NamespacedKey(plugin, "hunter_compass");
     }
 
@@ -63,12 +76,13 @@ public final class TrackingListener implements Listener {
     }
 
     public synchronized void stop() {
-        lastKnownByRunner.clear();
-        clickCooldown.clear();
+        HandlerList.unregisterAll(this);
+        onRoundEnd();
     }
 
     public void onRoundEnd() {
-        lastKnownByRunner.clear();
+        pendingDepartures.clear();
+        lastKnownByRunnerAndWorld.clear();
         clickCooldown.clear();
     }
 
@@ -76,191 +90,192 @@ public final class TrackingListener implements Listener {
      * 指南针物品管理
      * ------------------------------------------------------------------------ */
 
-    /** 创建一枚带 PDC 标记的“猎人追踪指南针”，并关闭其磁石追踪显示，便于后续用伪坐标驱动指向。 */
+    /** 兼容旧调用。未绑定的指南针只能在补发时换成当局物品。 */
     public ItemStack newTaggedHunterCompass() {
-        ItemStack it = new ItemStack(Material.COMPASS, 1);
-        ItemMeta meta = it.getItemMeta();
-        if (meta != null) {
-            meta.getPersistentDataContainer().set(hunterCompassKey, PersistentDataType.BYTE, (byte) 1);
-            if (meta instanceof CompassMeta cm) {
-                try { cm.setLodestoneTracked(false); } catch (Throwable ignored) {}
-                it.setItemMeta(cm);
-            } else {
-                it.setItemMeta(meta);
-            }
-        }
-        return it;
+        return newTaggedHunterCompass(new UUID(0, 0), -1);
+    }
+
+    public ItemStack newTaggedHunterCompass(UUID ownerId, long roundId) {
+        ItemStack item = new ItemStack(Material.COMPASS);
+        CompassMeta meta = (CompassMeta) item.getItemMeta();
+        var tags = meta.getPersistentDataContainer();
+        tags.set(hunterCompassKey, PersistentDataType.BYTE, (byte) 1);
+        tags.set(ownerKey, PersistentDataType.STRING, ownerId.toString());
+        tags.set(roundKey, PersistentDataType.LONG, roundId);
+        meta.setLodestoneTracked(false);
+        meta.setMaxStackSize(1);
+        item.setItemMeta(meta);
+        return item;
     }
 
     public boolean isTaggedHunterCompass(ItemStack item) {
-        if (item == null || item.getType() != Material.COMPASS) return false;
-        ItemMeta meta = item.getItemMeta();
-        if (meta == null) return false;
-        Byte v = meta.getPersistentDataContainer().get(hunterCompassKey, PersistentDataType.BYTE);
-        return v != null && v == (byte) 1;
+        return item != null && item.getType() == Material.COMPASS
+                && Byte.valueOf((byte) 1).equals(item.getPersistentDataContainer().get(hunterCompassKey, PersistentDataType.BYTE));
+    }
+
+    public boolean isValidHunterCompassFor(ItemStack item, UUID hunterId, long roundId) {
+        if (!isTaggedHunterCompass(item) || item.getAmount() != 1) return false;
+        var tags = item.getPersistentDataContainer();
+        return hunterId.toString().equals(tags.get(ownerKey, PersistentDataType.STRING))
+                && Long.valueOf(roundId).equals(tags.get(roundKey, PersistentDataType.LONG));
     }
 
     public void onBecameSpectator(UUID runnerId) {
-        lastKnownByRunner.remove(runnerId);
+        pendingDepartures.remove(runnerId);
+        lastKnownByRunnerAndWorld.remove(runnerId);
     }
 
-    /* ------------------------------------------------------------------------
-     * 跨世界追踪逻辑
-     * ------------------------------------------------------------------------ */
-
-    /** 逃亡者跨维度传送时，记录其离开维度前的最后坐标，供猎人在另一维度时仍能得到“最后已知位置”指向。 */
-    @EventHandler(ignoreCancelled = true)
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onRunnerPortalTeleport(PlayerTeleportEvent e) {
-        Player p = e.getPlayer();
-        if (!isActiveRunner(p)) return;
+        UUID runner = e.getPlayer().getUniqueId();
+        Location from = e.getFrom(), to = e.getTo();
+        if (!isActiveRunner(runner) || to == null || from.getWorld() == null || to.getWorld() == null) return;
+        UUID source = from.getWorld().getUID(), destination = to.getWorld().getUID();
+        if (source.equals(destination)) return;
+        // MONITOR 仍在传送之前。只有实际换维度后才提交，失败的请求下一 tick 失效。
+        Departure pending = new Departure(from.clone(), destination);
+        pendingDepartures.put(runner, pending);
+        tasks.run(() -> pendingDepartures.remove(runner, pending));
+    }
 
-        PlayerTeleportEvent.TeleportCause c = e.getCause();
-        if (c != PlayerTeleportEvent.TeleportCause.NETHER_PORTAL
-                && c != PlayerTeleportEvent.TeleportCause.END_PORTAL
-                && c != PlayerTeleportEvent.TeleportCause.END_GATEWAY) {
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onRunnerPortal(PlayerPortalEvent e) {
+        // PlayerPortalEvent 有单独的 HandlerList。
+        onRunnerPortalTeleport(e);
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onRunnerChangedWorld(PlayerChangedWorldEvent e) {
+        UUID runner = e.getPlayer().getUniqueId();
+        Departure pending = pendingDepartures.remove(runner);
+        if (!isActiveRunner(runner)) return;
+        UUID source = e.getFrom().getUID(), destination = e.getPlayer().getWorld().getUID();
+        var history = lastKnownByRunnerAndWorld.computeIfAbsent(runner, ignored -> new HashMap<>());
+        if (pending != null && destination.equals(pending.destination())
+                && source.equals(pending.from().getWorld().getUID())) {
+            history.put(source, pending.from());
+        }
+        history.remove(destination);
+    }
+
+    @EventHandler(ignoreCancelled = true)
+    public void onInventoryClick(InventoryClickEvent e) {
+        if (!(e.getWhoClicked() instanceof Player p) || !isActiveHunter(p)) return;
+        boolean insertIntoBundle = switch (e.getAction()) {
+            case PICKUP_ALL_INTO_BUNDLE, PICKUP_SOME_INTO_BUNDLE, PLACE_ALL_INTO_BUNDLE, PLACE_SOME_INTO_BUNDLE -> true;
+            default -> false;
+        };
+        if (insertIntoBundle && (isTaggedHunterCompass(e.getCurrentItem()) || isTaggedHunterCompass(e.getCursor()))) {
+            e.setCancelled(true);
             return;
         }
-
-        Location from = e.getFrom();
-        Location to   = e.getTo();
-        if (from == null || to == null || from.getWorld() == null || to.getWorld() == null) return;
-
-        if (from.getWorld() != to.getWorld()) {
-            lastKnownByRunner.put(p.getUniqueId(), from.clone());
+        boolean top = e.getRawSlot() >= 0 && e.getRawSlot() < e.getView().getTopInventory().getSize();
+        boolean shiftToContainer = e.isShiftClick() && e.getView().getTopInventory().getType() != InventoryType.CRAFTING;
+        if (isTaggedHunterCompass(e.getCurrentItem()) && (top || shiftToContainer || e.getClick() == ClickType.MIDDLE)) {
+            e.setCancelled(true);
+            return;
         }
-
-        Location last = lastKnownByRunner.get(p.getUniqueId());
-        if (last != null && last.getWorld() == to.getWorld()) {
-            lastKnownByRunner.remove(p.getUniqueId());
-        }
+        if (!top) return;
+        ItemStack swapped = switch (e.getClick()) {
+            case NUMBER_KEY -> e.getHotbarButton() < 0 ? null : p.getInventory().getItem(e.getHotbarButton());
+            case SWAP_OFFHAND -> p.getInventory().getItemInOffHand();
+            default -> null;
+        };
+        if (isTaggedHunterCompass(e.getCursor()) || isTaggedHunterCompass(swapped)) e.setCancelled(true);
     }
 
-    @EventHandler
-    public void onRunnerChangedWorld(PlayerChangedWorldEvent e) {
-        Player p = e.getPlayer();
-        if (!isActiveRunner(p)) return;
-
-        Location last = lastKnownByRunner.get(p.getUniqueId());
-        if (last != null && last.getWorld() == p.getWorld()) {
-            lastKnownByRunner.remove(p.getUniqueId());
-        }
+    @EventHandler(ignoreCancelled = true)
+    public void onInventoryDrag(InventoryDragEvent e) {
+        if (!(e.getWhoClicked() instanceof Player p) || !isActiveHunter(p) || !isTaggedHunterCompass(e.getOldCursor())) return;
+        int size = e.getView().getTopInventory().getSize();
+        if (e.getRawSlots().stream().anyMatch(slot -> slot >= 0 && slot < size)) e.setCancelled(true);
     }
 
-    /* ------------------------------------------------------------------------
-     * 交互事件
-     * ------------------------------------------------------------------------ */
+    @EventHandler(ignoreCancelled = true)
+    public void onInteractEntity(PlayerInteractEntityEvent e) {
+        if (isTaggedHunterCompass(e.getPlayer().getInventory().getItem(e.getHand()))) e.setCancelled(true);
+    }
 
-    /** 猎人手持追踪指南针右键：带冷却地锁定最近的逃亡者并刷新指针（见 {@link #updateCompassToNearestCandidate}）。 */
     @EventHandler
     public void onHunterRightClick(PlayerInteractEvent e) {
-        Action a = e.getAction();
-        if (a != Action.RIGHT_CLICK_AIR && a != Action.RIGHT_CLICK_BLOCK) return;
-
+        if (e.getAction() != Action.RIGHT_CLICK_AIR && e.getAction() != Action.RIGHT_CLICK_BLOCK) return;
         Player hunter = e.getPlayer();
-        if (!isActiveHunter(hunter)) return;
-        if (!consumeClick(hunter.getUniqueId())) return;
-
         EquipmentSlot hand = e.getHand();
         if (hand == null) return;
-
-        ItemStack used = (hand == EquipmentSlot.HAND)
-                ? hunter.getInventory().getItemInMainHand()
-                : hunter.getInventory().getItemInOffHand();
-
-        if (!isTaggedHunterCompass(used)) {
-            ItemStack off = hunter.getInventory().getItemInOffHand();
-            if (isTaggedHunterCompass(off)) {
-                used = off;
-            } else {
-                return;
-            }
+        ItemStack used = hunter.getInventory().getItem(hand);
+        if (!isTaggedHunterCompass(used)) return;
+        e.setCancelled(true);
+        if (!isActiveHunter(hunter)) {
+            hunter.getInventory().setItem(hand, null);
+            return;
         }
-
-        if (a == Action.RIGHT_CLICK_BLOCK) {
-            e.setUseInteractedBlock(Result.DENY);
+        UUID id = hunter.getUniqueId();
+        if (!isValidHunterCompassFor(used, id, gameManager.getRoundId())) {
+            playerRoleManager.ensureHunterCompass(hunter);
+            return;
         }
-
-        boolean ok = updateCompassToNearestCandidate(hunter, used);
-        if (!ok) {
+        if (!consumeClick(id)) return;
+        if (!updateCompassToNearestCandidate(hunter, used)) {
+            clearCompassTarget(used);
             msg.sendActionBar(hunter, "compass.no_last");
         }
     }
 
-    /* ------------------------------------------------------------------------
-     * 目标搜索逻辑
-     * ------------------------------------------------------------------------ */
+    private record Target(UUID runner, Location location, double distanceSquared, boolean live) {}
 
-    /**
-     * 在猎人当前世界内选取最近的目标（优先同世界在线逃亡者，其次跨世界逃亡者的最后已知位置），
-     * 并把指南针指向它。
-     *
-     * <p><b>反作弊要点</b>：写入指南针的并非真实坐标，而是沿真实方向上的“伪目标”——100 格内按真实距离、
-     * 超过 100 格则随机化为 90–110 格，且抹平 Y 轴。这样猎人只能得到方向感，无法用磁石坐标精确算出逃亡者位置。
-     * 真实的远近/上下信息改以 ActionBar 文案模糊提示。
-     */
+    private Target nearest(Location origin, boolean live) {
+        Target best = null;
+        UUID world = origin.getWorld().getUID();
+        for (UUID id : playerRoleManager.getRunnerIds()) {
+            if (!isActiveRunner(id)) continue;
+            Player runner = Bukkit.getPlayer(id);
+            boolean online = runner != null && runner.isOnline();
+            if (online && runner.isDead()) continue;
+            Location location;
+            if (live) {
+                if (!online || !world.equals(runner.getWorld().getUID())) continue;
+                location = runner.getLocation();
+            } else {
+                if (!online && !playerRoleManager.isWithinDisconnectGrace(id)) continue;
+                location = lastKnownByRunnerAndWorld.getOrDefault(id, Map.of()).get(world);
+                if (location == null) continue;
+            }
+            double dx = origin.getX() - location.getX(), dz = origin.getZ() - location.getZ();
+            double d2 = dx * dx + dz * dz;
+            if (best == null || d2 < best.distanceSquared()) best = new Target(id, location, d2, live);
+        }
+        return best;
+    }
+
     private boolean updateCompassToNearestCandidate(Player hunter, ItemStack compassInHand) {
-        World hw = hunter.getWorld();
-        if (hw == null) return false;
-
         Location hLoc = hunter.getLocation();
-
-        UUID bestId = null;
-        String bestName = null;
-        Location bestLoc = null;
-        double minD2 = Double.MAX_VALUE;
-        boolean isCurrent = false;
-
-        // 搜索同世界在线 Runner
-        for (UUID rid : playerRoleManager.getRunnerIds()) {
-            Player p = Bukkit.getPlayer(rid);
-            if (p == null || !p.isOnline()) continue;
-            if (p.getWorld() != hw) continue;
-
-            Location pLoc = p.getLocation();
-            double d2 = hLoc.distanceSquared(pLoc);
-            if (d2 < minD2) {
-                minD2 = d2;
-                bestId = rid;
-                bestName = p.getName();
-                bestLoc = pLoc;
-                isCurrent = true;
-            }
-        }
-
-        // 搜索跨世界 Runner 的最后已知位置
-        for (Map.Entry<UUID, Location> ent : lastKnownByRunner.entrySet()) {
-            UUID rid = ent.getKey();
-            if (!isActiveRunner(rid)) continue;
-            Location last = ent.getValue();
-            if (last == null || last.getWorld() != hw) continue;
-
-            double d2 = safeDistance2(hLoc, last);
-            if (d2 < minD2) {
-                minD2 = d2;
-                bestId = rid;
-                bestLoc = last;
-                bestName = null;
-                isCurrent = false;
-            }
-        }
-
-        if (bestId == null || bestLoc == null) return false;
-
+        Target best = nearest(hLoc, true);
+        if (best == null) best = nearest(hLoc, false);
+        if (best == null) return false;
+        boolean isCurrent = best.live();
+        Location bestLoc = best.location();
         org.bukkit.util.Vector direction = bestLoc.toVector().subtract(hLoc.toVector());
         double deltaY = direction.getY();
         direction.setY(0);
 
-        double realDist = direction.length();
+        double realDist = Math.sqrt(best.distanceSquared());
         Location fakeTarget;
 
-        if (realDist < 0.1) {
-            fakeTarget = hLoc.clone();
+        if (realDist < 100.0) {
+            // 很近：直接使用真实坐标，仅固定 Y 轴
+            fakeTarget = bestLoc.clone();
+            fakeTarget.setY(hLoc.getY());
         } else {
+            // 按距离档位构建固定距离的方向向量
             double fakeDist;
-            if (realDist < 100.0) {
-                fakeDist = Math.max(5.0, realDist);
+            if (realDist < 400.0) {
+                fakeDist = 200.0;   // 较近
+            } else if (realDist < 1000.0) {
+                fakeDist = 500.0;   // 较远
+            } else if (realDist < 2000.0) {
+                fakeDist = 800.0;   // 很远
             } else {
-                fakeDist = 90.0 + java.util.concurrent.ThreadLocalRandom.current().nextDouble() * 20.0;
+                fakeDist = 1500.0;  // 超远
             }
             direction.normalize().multiply(fakeDist);
             fakeTarget = hLoc.clone().add(direction);
@@ -269,10 +284,8 @@ public final class TrackingListener implements Listener {
 
         if (!writeCompass(compassInHand, fakeTarget)) return false;
 
-        if (bestName == null) {
-            Player p = Bukkit.getPlayer(bestId);
-            bestName = (p != null) ? p.getName() : "Runner";
-        }
+        Player runner = Bukkit.getPlayer(best.runner());
+        String bestName = runner == null ? msg.tr("compass.unknown_runner") : runner.getName();
 
         String vHint = "";
         if (isCurrent) {
@@ -285,14 +298,26 @@ public final class TrackingListener implements Listener {
             }
         }
 
-        int dist = (int) Math.round(Math.sqrt(minD2));
         String distKey;
-        if (dist < 100) distKey = "compass.dist.very_close";
-        else if (dist < 400) distKey = "compass.dist.close";
-        else if (dist < 1000) distKey = "compass.dist.far";
-        else distKey = "compass.dist.very_far";
+        String distRange;
+        if (realDist < 100) {
+            distKey = "compass.dist.very_close";
+            distRange = " (<100" + msg.tr("compass.dist.blocks") + ")";
+        } else if (realDist < 400) {
+            distKey = "compass.dist.close";
+            distRange = " (100-400" + msg.tr("compass.dist.blocks") + ")";
+        } else if (realDist < 1000) {
+            distKey = "compass.dist.far";
+            distRange = " (400-1000" + msg.tr("compass.dist.blocks") + ")";
+        } else if (realDist < 2000) {
+            distKey = "compass.dist.very_far";
+            distRange = " (1000-2000" + msg.tr("compass.dist.blocks") + ")";
+        } else {
+            distKey = "compass.dist.extreme";
+            distRange = " (≥2000" + msg.tr("compass.dist.blocks") + ")";
+        }
 
-        String distDesc = msg.tr(distKey);
+        String distDesc = msg.tr(distKey) + distRange;
 
         if (isCurrent) {
             msg.sendActionBar(hunter, "compass.locked_nearest", bestName, distDesc + vHint);
@@ -313,21 +338,21 @@ public final class TrackingListener implements Listener {
         if (compass == null || compass.getType() != Material.COMPASS) return false;
         if (target == null || target.getWorld() == null) return false;
 
-        ItemMeta meta = compass.getItemMeta();
-        if (!(meta instanceof CompassMeta cm)) return false;
+        if (!(compass.getItemMeta() instanceof CompassMeta cm)) return false;
+        Location current = cm.getLodestone();
+        if (current != null && current.getWorld() != null
+                && current.getWorld().getUID().equals(target.getWorld().getUID())
+                && current.getBlockX() == target.getBlockX() && current.getBlockY() == target.getBlockY()
+                && current.getBlockZ() == target.getBlockZ() && !cm.isLodestoneTracked()) return true;
+        cm.setLodestone(target);
+        cm.setLodestoneTracked(false);
+        return compass.setItemMeta(cm);
+    }
 
-        if (cm.hasLodestone()) {
-            Location current = cm.getLodestone();
-            if (current != null && current.equals(target)) return true;
-        }
-
-        try {
-            cm.setLodestone(target);
-            cm.setLodestoneTracked(false);
-            compass.setItemMeta(cm);
-            return true;
-        } catch (Throwable t) {
-            return false;
+    private void clearCompassTarget(ItemStack compassInHand) {
+        if (compassInHand.getItemMeta() instanceof CompassMeta cm && cm.hasLodestone()) {
+            cm.setLodestone(null);
+            compassInHand.setItemMeta(cm);
         }
     }
 
@@ -342,20 +367,10 @@ public final class TrackingListener implements Listener {
         return playerRoleManager.getRole(id) == PlayerRole.RUNNER;
     }
 
-    private boolean isActiveRunner(Player p) {
-        return p != null && isActiveRunner(p.getUniqueId());
-    }
-
-    private static double safeDistance2(@Nullable Location a, @Nullable Location b) {
-        if (a == null || b == null) return Double.MAX_VALUE / 4;
-        if (a.getWorld() != b.getWorld()) return Double.MAX_VALUE / 4;
-        return a.distanceSquared(b);
-    }
-
     private boolean consumeClick(UUID hunterId) {
         long now = System.currentTimeMillis();
         Long last = clickCooldown.get(hunterId);
-        if (last != null && now - last < CLICK_COOLDOWN_MS) return false;
+        if (last != null && now - last < settingsProvider.get().compassCooldownMillis) return false;
         clickCooldown.put(hunterId, now);
         return true;
     }

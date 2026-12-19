@@ -10,7 +10,11 @@ import top.chancelethay.minehunt.utils.Tasks;
 
 import java.util.*;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import org.bukkit.block.data.Waterlogged;
+import top.chancelethay.minehunt.utils.SettingsProvider;
 
 /**
  * 出生点散布服务。
@@ -23,7 +27,7 @@ import java.util.function.Consumer;
  */
 public final class SpawnScatterManager {
 
-    private final Settings settings;
+    private final SettingsProvider settingsProvider;
     private final Tasks tasks;
     private PlayerRoleManager playerRoleManager;
 
@@ -36,294 +40,213 @@ public final class SpawnScatterManager {
             Biome.RIVER, Biome.FROZEN_RIVER
     );
 
-    public SpawnScatterManager(Settings settings, Tasks tasks) {
-        this.settings = settings;
+    public SpawnScatterManager(SettingsProvider settingsProvider, Tasks tasks) {
+        this.settingsProvider = settingsProvider;
         this.tasks = tasks;
     }
 
-    public void setPlayerRoleManager(PlayerRoleManager svc) {
-        this.playerRoleManager = svc;
-    }
+    public void setPlayerRoleManager(PlayerRoleManager roles) { playerRoleManager = roles; }
 
-    /**
-     * 异步为所有逃亡者与猎人选点并传送，全部完成后回调 {@code onComplete}（在主线程执行）。
-     *
-     * @param world      目标世界，为 {@code null} 时回退到配置的游戏世界
-     * @param onComplete 传送完成后的回调，可为 {@code null}
-     */
     public void performSpawnsAsync(World world, Runnable onComplete) {
-        final World w = (world == null) ? Bukkit.getWorld(settings.gameWorld) : world;
-        if (w == null) {
-            if (onComplete != null) onComplete.run();
+        performSpawnsAsync(world, () -> false, onComplete, reason -> tasks.getPlugin().getLogger().warning(reason));
+    }
+
+    public void performSpawnsAsync(World world, BooleanSupplier isCancelled, Runnable onComplete, Consumer<String> onFailure) {
+        if (isCancelled.getAsBoolean()) return;
+        if (world == null) {
+            onFailure.accept("Game world is missing");
             return;
         }
-
-        List<Player> runners = playerRoleManager.getOnlineRunners();
-        List<Player> hunters = playerRoleManager.getOnlineHunters();
-
-        processRunnersAsync(w, runners, new ArrayList<>(), (runnerLocs) -> {
-            findHunterCenterAsync(w, (hunterCenter) -> {
-                tasks.run(() -> {
-                    for (int i = 0; i < runners.size(); i++) {
-                        if (i < runnerLocs.size()) {
-                            tpReset(runners.get(i), runnerLocs.get(i));
-                        } else {
-                            tpReset(runners.get(i), w.getSpawnLocation());
-                        }
-                    }
-
-                    scatterHuntersAround(w, hunters, hunterCenter);
-                    trySetWorldSpawn(w, hunterCenter);
-
-                    if (onComplete != null) onComplete.run();
-                });
-            });
-        });
-    }
-
-    // =================================================================================
-    //  Runner 异步处理链
-    // =================================================================================
-
-    private void processRunnersAsync(World world, List<Player> remainingRunners, List<Location> taken, Consumer<List<Location>> onAllDone) {
-        if (remainingRunners.isEmpty()) {
-            onAllDone.accept(taken);
-            return;
-        }
-
-        int index = taken.size();
-        if (index >= remainingRunners.size()) {
-            onAllDone.accept(taken);
-            return;
-        }
-
-        findSingleRunnerSpotAsync(world, taken, (loc) -> {
-            taken.add(loc);
-            processRunnersAsync(world, remainingRunners, taken, onAllDone);
-        });
-    }
-
-    private void findSingleRunnerSpotAsync(World world, List<Location> taken, Consumer<Location> onFound) {
-        int cx = world.getSpawnLocation().getBlockX();
-        int cz = world.getSpawnLocation().getBlockZ();
-        int radius = Math.max(16, Math.max(MIN_RING_RADIUS, settings.runnerRingRadius));
-        int jitter = Math.max(0, settings.runnerRingJitter);
-        int tries = Math.max(8, settings.scatterMaxTries);
-
-        attemptFindSpotRecursively(world, cx, cz, radius, jitter, tries, taken, onFound);
-    }
-
-    private void attemptFindSpotRecursively(World world, int cx, int cz, int radius, int jitter, int triesLeft, List<Location> taken, Consumer<Location> callback) {
-        if (triesLeft <= 0) {
-            callback.accept(fallbackWorldSpawn(world));
-            return;
-        }
-
-        Random rnd = ThreadLocalRandom.current();
-        double ang = rnd.nextDouble() * Math.PI * 2.0;
-        int r = radius + (jitter <= 0 ? 0 : rnd.nextInt(-jitter, jitter + 1));
-        if (r < MIN_RING_RADIUS) r = MIN_RING_RADIUS;
-
-        int x = cx + (int) Math.round(Math.cos(ang) * r);
-        int z = cz + (int) Math.round(Math.sin(ang) * r);
-
-        world.getChunkAtAsync(new Location(world, x, 0, z)).thenAccept(chunk -> {
-            tasks.run(() -> {
-                Location cand = toTopSafe(world, x, z);
-                boolean valid = (cand != null);
-
-                if (valid) {
-                    for (Location used : taken) {
-                        if (used.distanceSquared(cand) < (24 * 24)) {
-                            valid = false;
-                            break;
-                        }
-                    }
-                }
-
-                if (valid) {
-                    callback.accept(cand);
-                } else {
-                    attemptFindSpotRecursively(world, cx, cz, radius, jitter, triesLeft - 1, taken, callback);
-                }
-            });
-        }).exceptionally(ex -> {
-            ex.printStackTrace();
-            tasks.run(() -> callback.accept(fallbackWorldSpawn(world)));
-            return null;
-        });
-    }
-
-    /**
-     * 同步地在 {@code center} 周围 {@code radius} 范围内尝试找一个安全落点（最多 10 次）。
-     * 找不到则原样返回 {@code center}。用于中途加入等需要即时定位的场景。
-     */
-    public Location findSafeSpotNearSync(Location center, int radius) {
-        if (center == null || center.getWorld() == null) return center;
-        World w = center.getWorld();
-
-        for (int i = 0; i < 10; i++) {
-            int dx = java.util.concurrent.ThreadLocalRandom.current().nextInt(-radius, radius + 1);
-            int dz = java.util.concurrent.ThreadLocalRandom.current().nextInt(-radius, radius + 1);
-
-            Location cand = toTopSafe(w, center.getBlockX() + dx, center.getBlockZ() + dz);
-            if (cand != null) return cand;
-        }
-
-        return center;
-    }
-
-    // =================================================================================
-    //  Hunter 异步处理
-    // =================================================================================
-
-    private void findHunterCenterAsync(World world, Consumer<Location> onFound) {
-        int cx = world.getSpawnLocation().getBlockX();
-        int cz = world.getSpawnLocation().getBlockZ();
-        int ringR = Math.max(16, Math.max(MIN_RING_RADIUS, settings.runnerRingRadius));
-
-        int inner = 0;
-        int outer = Math.min(48, ringR / 3);
-
-        int tries = Math.max(8, settings.scatterMaxTries);
-
-        attemptFindCenterRecursively(world, cx, cz, inner, outer, tries, onFound);
-    }
-
-    private void attemptFindCenterRecursively(World world, int cx, int cz, int rMin, int rMax, int triesLeft, Consumer<Location> callback) {
-        if (triesLeft <= 0) {
-            callback.accept(fallbackWorldSpawn(world));
-            return;
-        }
-
-        Random rnd = ThreadLocalRandom.current();
-        double ang = rnd.nextDouble() * Math.PI * 2.0;
-        double dist = rMin + rnd.nextDouble() * (rMax - rMin);
-
-        int x = cx + (int) Math.round(Math.cos(ang) * dist);
-        int z = cz + (int) Math.round(Math.sin(ang) * dist);
-
-        world.getChunkAtAsync(new Location(world, x, 0, z)).thenAccept(chunk -> {
-            tasks.run(() -> {
-                Location cand = toTopSafe(world, x, z);
-                if (cand != null) {
-                    callback.accept(cand);
-                } else {
-                    attemptFindCenterRecursively(world, cx, cz, rMin, rMax, triesLeft - 1, callback);
-                }
-            });
-        }).exceptionally(ex -> {
-            ex.printStackTrace();
-            tasks.run(() -> callback.accept(fallbackWorldSpawn(world)));
-            return null;
-        });
-    }
-
-    private void scatterHuntersAround(World world, List<Player> hunters, Location center) {
-        final Random rnd = ThreadLocalRandom.current();
-        final int jitterR = Math.max(0, settings.hunterCenterScatterRadius);
-
-        for (Player h : hunters) {
-            if (h == null) continue;
-            Location target = center.clone().add(
-                    rnd.nextInt(-jitterR, jitterR + 1),
-                    0,
-                    rnd.nextInt(-jitterR, jitterR + 1)
-            );
-            Location safe = toTopSafe(world, target.getBlockX(), target.getBlockZ());
-            if (safe == null) safe = center;
-            tpReset(h, safe);
-        }
-    }
-
-    // =================================================================================
-    //  辅助方法
-    // =================================================================================
-
-    /**
-     * 把给定 (x,z) 解析为一个安全的站立点：取地表最高方块，校验非水域、地面坚实不危险、高度合理、
-     * 且头顶有两格净空。任一条件不满足返回 {@code null}（表示此点不可用）。
-     */
-    private Location toTopSafe(World world, int x, int z) {
-        int surfaceY = world.getHighestBlockYAt(x, z);
-        Biome biome = world.getBiome(x, surfaceY, z);
-        if (isWaterBiome(biome)) return null;
-
-        Block top = world.getBlockAt(x, surfaceY, z);
-        if (top.getType().isAir()) {
-            top = world.getBlockAt(x, surfaceY - 1, z);
-        }
-
-        int y = top.getY();
-        if (!withinSafeY(world, y)) return null;
-
-        if (!isSolidGround(top.getType())) return null;
-        if (isHazardGround(top.getType())) return null;
-
-        Block head  = world.getBlockAt(x, y + 1, z);
-        Block head2 = world.getBlockAt(x, y + 2, z);
-        if (!isClearSpace(head.getType())) return null;
-        if (!isClearSpace(head2.getType())) return null;
-
-        return new Location(world, x + 0.5, y + 1.01, z + 0.5);
-    }
-
-    private boolean withinSafeY(World w, int y) {
-        World.Environment env = w.getEnvironment();
-        return switch (env) {
-            case NORMAL -> y >= 54 && y <= 300;
-            case NETHER -> y >= w.getMinHeight() + 6 && y <= w.getMaxHeight() - 6;
-            case THE_END -> y >= 40 && y <= 300;
-            default -> true;
-        };
-    }
-
-    private Location fallbackWorldSpawn(World world) {
-        Location s = world.getSpawnLocation();
-        Location safe = toTopSafe(world, s.getBlockX(), s.getBlockZ());
-        return (safe != null) ? safe : s.clone().add(0.5, 1, 0.5);
-    }
-
-    private void tpReset(Player p, Location loc) {
         try {
-            p.teleport(loc);
-            p.setFallDistance(0f);
-            p.setFireTicks(0);
-        } catch (Throwable ignored) {}
+            Scatter scatter = new Scatter(world, isCancelled, onComplete, onFailure);
+            scatter.step(scatter::candidate);
+        } catch (RuntimeException | LinkageError ex) {
+            onFailure.accept(ex.toString());
+        }
     }
 
-    private void trySetWorldSpawn(World world, Location loc) {
-        try {
-            world.setSpawnLocation(loc);
+    /** 一次开局只保留一个待加载区块。全部玩家选点完成后才开始传送。 */
+    private final class Scatter {
+        final World world;
+        final Settings s = settingsProvider.get();
+        final BooleanSupplier cancelled;
+        final Runnable done;
+        final Consumer<String> failure;
+        final List<Player> runners = playerRoleManager.getOnlineRunners();
+        final List<Player> hunters = playerRoleManager.getOnlineHunters();
+        final List<Location> runnerSpots = new ArrayList<>();
+        final List<Location> hunterSpots = new ArrayList<>();
+        final Location spawn;
+        final int ring;
+        Location hunterCenter;
+        int attempts;
+        boolean finished;
+
+        Scatter(World world, BooleanSupplier cancelled, Runnable done, Consumer<String> failure) {
+            this.world = world;
+            this.cancelled = cancelled;
+            this.done = done;
+            this.failure = failure;
+            WorldBorder border = world.getWorldBorder();
+            Location center = border.getCenter();
+            double radius = border.getSize() / 2.0;
+            ring = Math.min(s.runnerRingRadius, Math.max(MIN_RING_RADIUS, (int) radius - 3));
+            // 小边界或离原点很远的世界出生点也要给整圈散点留出空间。
+            double margin = Math.max(0.0, radius - ring - 2);
+            spawn = world.getSpawnLocation().clone();
+            spawn.setX(Math.clamp(spawn.getX(), center.getX() - margin, center.getX() + margin));
+            spawn.setZ(Math.clamp(spawn.getZ(), center.getZ() - margin, center.getZ() + margin));
+        }
+
+        void step(Runnable action) {
+            try {
+                if (finished || cancelled.getAsBoolean()) return;
+                if (Bukkit.getWorld(s.gameWorld) != world) throw new IllegalStateException("Game world unloaded");
+                action.run();
+            } catch (RuntimeException | LinkageError ex) {
+                finished = true;
+                failure.accept(ex.toString());
+            }
+        }
+
+        void candidate() {
+            if (runners.isEmpty() || hunters.isEmpty()) throw new IllegalStateException("Missing team");
+            if (hunterSpots.size() == hunters.size()) {
+                finish();
+                return;
+            }
+            boolean runner = runnerSpots.size() < runners.size();
+            int attempt = attempts++;
+            if (attempt >= s.scatterMaxTries + 16) throw new IllegalStateException("No safe scatter location");
+            ThreadLocalRandom rng = ThreadLocalRandom.current();
+            int x = spawn.getBlockX(), z = spawn.getBlockZ();
+            if (attempt >= s.scatterMaxTries) {
+                Location fallback = fallbackWorldSpawn(attempt - s.scatterMaxTries);
+                x = fallback.getBlockX();
+                z = fallback.getBlockZ();
+            } else if (runner) {
+                double angle = rng.nextDouble(2 * Math.PI);
+                int jitter = Math.min(s.runnerRingJitter, ring / 2);
+                int radius = Math.clamp(ring + rng.nextInt(-jitter, jitter + 1), MIN_RING_RADIUS,
+                        Math.max(MIN_RING_RADIUS, (int) (world.getWorldBorder().getSize() / 2.0) - 2));
+                x += (int) Math.round(Math.cos(angle) * radius);
+                z += (int) Math.round(Math.sin(angle) * radius);
+            } else if (hunterCenter == null) {
+                int limit = Math.min(48, ring / 3);
+                x += rng.nextInt(-limit, limit + 1);
+                z += rng.nextInt(-limit, limit + 1);
+            } else {
+                int r = s.hunterCenterScatterRadius;
+                x = hunterCenter.getBlockX() + rng.nextInt(-r, r + 1);
+                z = hunterCenter.getBlockZ() + rng.nextInt(-r, r + 1);
+            }
+            load(x, z, runner);
+        }
+
+        Location fallbackWorldSpawn(int attempt) {
+            Location center = hunterCenter == null ? spawn : hunterCenter;
+            if (attempt == 0) return center;
+            var rng = ThreadLocalRandom.current();
+            return center.clone().add(rng.nextInt(-24, 25), 0, rng.nextInt(-24, 25));
+        }
+
+        void load(int x, int z, boolean runner) {
+            world.getChunkAtAsync(x >> 4, z >> 4).copy().orTimeout(30, TimeUnit.SECONDS).whenComplete((chunk, error) -> {
+                if (cancelled.getAsBoolean()) return;
+                tasks.run(() -> step(() -> {
+                    if (error != null) throw new IllegalStateException("Chunk load failed: " + error, error);
+                    if (chunk == null || chunk.getWorld() != world) throw new IllegalStateException("Missing scatter chunk");
+                    Location spot = toTopSafe(world, x, z);
+                    int gap = runner ? 24 : Math.min(48, ring);
+                    if (spot != null && runnerSpots.stream().allMatch(other -> horizontalDistanceSquared(spot, other) >= gap * gap)) {
+                        if (runner) runnerSpots.add(spot);
+                        else {
+                            if (hunterCenter == null) hunterCenter = spot;
+                            hunterSpots.add(spot);
+                        }
+                        attempts = 0;
+                    }
+                    candidate();
+                }));
+            });
+        }
+
+        void finish() {
+            if (cancelled.getAsBoolean()) return;
+            teleport(runners, runnerSpots);
+            teleport(hunters, hunterSpots);
+            if (cancelled.getAsBoolean()) return;
+            if (!world.setSpawnLocation(hunterCenter)) throw new IllegalStateException("Cannot set hunter spawn");
             world.setGameRule(GameRules.RESPAWN_RADIUS, 0);
-        } catch (Throwable ignored) {}
+            if (!cancelled.getAsBoolean() && done != null) done.run();
+            finished = true;
+        }
+
+        void teleport(List<Player> players, List<Location> spots) {
+            for (int i = 0; i < players.size(); i++) {
+                if (cancelled.getAsBoolean()) return;
+                Player p = players.get(i);
+                if (!p.isOnline() || !playerRoleManager.isActiveCompetitor(p.getUniqueId())) continue;
+                if (!playerRoleManager.safeTeleport(p, spots.get(i))) {
+                    throw new IllegalStateException("Scatter teleport failed: " + p.getName());
+                }
+            }
+        }
     }
 
-    private boolean isWaterBiome(Biome b) {
-        return b != null && WATER_BIOMES.contains(b);
+    private static double horizontalDistanceSquared(Location a, Location b) {
+        double dx = a.getX() - b.getX(), dz = a.getZ() - b.getZ();
+        return dx * dx + dz * dz;
     }
 
-    private boolean isLiquid(Material m) {
-        return m == Material.WATER || m == Material.LAVA;
+    /** 找不到安全位置时返回 null，由入队服务拒绝本次加入。 */
+    public Location findSafeSpotNearSync(Location center, int radius) {
+        if (center == null || center.getWorld() == null) return null;
+        World world = center.getWorld();
+        var rng = ThreadLocalRandom.current();
+        for (int i = 0; i <= 10; i++) {
+            int x = center.getBlockX() + (i == 10 ? 0 : rng.nextInt(-radius, radius + 1));
+            int z = center.getBlockZ() + (i == 10 ? 0 : rng.nextInt(-radius, radius + 1));
+            if (world.getEnvironment() == World.Environment.NETHER) {
+                int y = Math.clamp(center.getBlockY(), 8, 122);
+                for (int dy = 0; dy <= Math.max(y - 8, 122 - y); dy++) {
+                    Location spot = y + dy <= 122 ? safeAt(world, x, y + dy, z) : null;
+                    if (spot == null && dy != 0 && y - dy >= 8) spot = safeAt(world, x, y - dy, z);
+                    if (spot != null) return spot;
+                }
+            } else {
+                Location spot = toTopSafe(world, x, z);
+                if (spot != null) return spot;
+            }
+        }
+        return null;
     }
 
-    private boolean isClearSpace(Material m) {
-        if (m.isAir()) return true;
-        if (isLiquid(m)) return false;
-        return !m.isOccluding();
+    private Location toTopSafe(World world, int x, int z) {
+        int y = world.getHighestBlockYAt(x, z, HeightMap.MOTION_BLOCKING) + 1;
+        if (y <= world.getMinHeight() || y + 1 >= world.getMaxHeight()) return null;
+        if (WATER_BIOMES.contains(world.getBiome(x, y - 1, z))) return null;
+        return safeAt(world, x, y, z);
     }
 
-    private boolean isSolidGround(Material m) {
-        return m != null && !m.isAir() && m.isSolid() && !isLiquid(m);
+    private Location safeAt(World w, int x, int y, int z) {
+        Block ground = w.getBlockAt(x, y - 1, z);
+        if (!ground.getType().isSolid() || unsafe(ground)) return null;
+        for (int dy = 0; dy < 2; dy++) {
+            Block space = w.getBlockAt(x, y + dy, z);
+            if (!space.isPassable() || unsafe(space)) return null;
+        }
+        Location spot = new Location(w, x + 0.5, y, z + 0.5);
+        return w.getWorldBorder().isInside(spot) ? spot : null;
     }
 
-    private boolean isHazardGround(Material m) {
-        return switch (m) {
-            case SAND, RED_SAND, GRAVEL,
-                 CACTUS, CAMPFIRE, SOUL_CAMPFIRE,
-                 MAGMA_BLOCK,
-                 SWEET_BERRY_BUSH,
-                 POWDER_SNOW -> true;
+    private static boolean unsafe(Block block) {
+        Material material = block.getType();
+        if (block.isLiquid() || Tag.LEAVES.isTagged(material)
+                || block.getBlockData() instanceof Waterlogged water && water.isWaterlogged()) return true;
+        return switch (material) {
+            case WATER, LAVA, FIRE, SOUL_FIRE, CACTUS, SWEET_BERRY_BUSH, CAMPFIRE, SOUL_CAMPFIRE,
+                 POWDER_SNOW, MAGMA_BLOCK, WITHER_ROSE, POINTED_DRIPSTONE, BUBBLE_COLUMN -> true;
             default -> false;
         };
     }

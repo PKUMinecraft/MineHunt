@@ -1,15 +1,15 @@
 package top.chancelethay.minehunt.command;
 
 import org.bukkit.Bukkit;
+import top.chancelethay.minehunt.game.manager.JoinService;
 import org.bukkit.Location;
 import org.bukkit.World;
 import org.bukkit.command.*;
 import org.bukkit.configuration.file.FileConfiguration;
 import org.bukkit.entity.Player;
-import org.bukkit.plugin.java.JavaPlugin;
+import top.chancelethay.minehunt.MineHuntPlugin;
 import org.bukkit.util.StringUtil;
-import top.chancelethay.minehunt.utils.Settings;
-import top.chancelethay.minehunt.utils.SettingsLoader;
+import top.chancelethay.minehunt.utils.SettingsProvider;
 import top.chancelethay.minehunt.game.GameState;
 import top.chancelethay.minehunt.game.PlayerRole;
 import top.chancelethay.minehunt.game.WinReason;
@@ -28,9 +28,10 @@ import org.jetbrains.annotations.NotNull;
  */
 public final class MineHuntCommand implements CommandExecutor, TabCompleter {
 
-    private final JavaPlugin plugin;
+    private final MineHuntPlugin plugin;
     private final MessageService msg;
-    private Settings settings;
+    private final JoinService joinService;
+    private final SettingsProvider settingsProvider;
     private final GameManager game;
     private final GameWorldManager worlds;
     private final PlayerRoleManager playerRoleManager;
@@ -39,38 +40,39 @@ public final class MineHuntCommand implements CommandExecutor, TabCompleter {
     private static final List<String> SUB_COMMANDS_PLAYER = List.of("help", "join");
     private static final List<String> SUB_COMMANDS_ADMIN = List.of(
             "help", "join", "start", "forcestart", "end",
-            "status", "lockroles", "setlobby", "goto", "wait"
+            "status", "lockroles", "setlobby", "goto", "wait", "reload", "reset"
     );
     private static final List<String> ROLES = List.of("runner", "hunter", "spectator");
     private static final List<String> ONOFF = List.of("on", "off");
     private static final List<String> TARGETS_BASE = List.of("lobby", "game", "nether", "end");
 
-    public MineHuntCommand(JavaPlugin plugin,
+    public MineHuntCommand(MineHuntPlugin plugin,
                            MessageService msg,
-                           Settings settings,
+                           SettingsProvider settingsProvider,
                            GameManager game,
                            GameWorldManager worlds,
                            PlayerRoleManager playerRoleManager,
-                           CommandGuard guard) {
+                           CommandGuard guard, JoinService joinService) {
         this.plugin = plugin;
         this.msg = msg;
-        this.settings = settings;
+        this.joinService = joinService;
+        this.settingsProvider = settingsProvider;
         this.game = game;
         this.worlds = worlds;
         this.playerRoleManager = playerRoleManager;
         this.guard = guard;
     }
 
-    public void setSettings(Settings s) { this.settings = s; }
 
     /**
      * 分发 {@code /minehunt <子指令>}。玩家子指令：{@code help}、{@code join}；
      * 管理员子指令（需 {@code minehunt.admin}）：{@code start}、{@code forcestart}、{@code end}、
-     * {@code status}、{@code lockroles}、{@code setlobby}、{@code goto}、{@code wait}。
+     * {@code status}、{@code lockroles}、{@code setlobby}、{@code goto}、{@code wait}、{@code reload}、{@code reset}。
      * 各分支统一通过 {@link CommandGuard} 做权限 / 发送者 / 状态前置校验。
      */
     @Override
     public boolean onCommand(@NotNull CommandSender sender, @NotNull Command command, @NotNull String label, String[] args) {
+        var settings = settingsProvider.get();
         final String sub = (args.length == 0 ? "help" : args[0].toLowerCase(Locale.ROOT));
 
         switch (sub) {
@@ -96,8 +98,27 @@ public final class MineHuntCommand implements CommandExecutor, TabCompleter {
 
             case "end": {
                 if (!guard.requireAdmin(sender)) return true;
-                if (!guard.requireState(sender, GameState.RUNNING, GameState.COUNTDOWN)) return true;
-                game.tryEnd(WinReason.UNKNOWN);
+                if (!guard.requireState(sender, GameState.RUNNING, GameState.COUNTDOWN, GameState.STARTING)) return true;
+                if (game.getState() == GameState.RUNNING) game.tryEnd(WinReason.UNKNOWN);
+                else game.cancelStartOrCountdown();
+                return true;
+            }
+
+            case "reload": {
+                if (!guard.requireAdmin(sender)) return true;
+                List<String> notices = new ArrayList<>();
+                if (plugin.reloadAllConfigs(notices::add)) {
+                    notices.forEach(sender::sendMessage);
+                    msg.send(sender, "cmd.reload.ok");
+                } else {
+                    msg.send(sender, "cmd.reload.fail", String.join(" / ", notices));
+                }
+                return true;
+            }
+
+            case "reset": {
+                if (!guard.requireAdmin(sender)) return true;
+                msg.send(sender, game.getState() == GameState.RESET_FAILED && game.retryReset() ? "cmd.reset.retrying" : "cmd.reset.not_needed");
                 return true;
             }
 
@@ -122,13 +143,7 @@ public final class MineHuntCommand implements CommandExecutor, TabCompleter {
                         resetting
                 );
 
-                String extra = String.format(
-                        "&7NextPrep:&b %s &7| Ready:&b %s &7| Next%%:&b %d",
-                        nextPreparing ? "true" : "false",
-                        nextReady ? "true" : "false",
-                        nextPct
-                );
-                sender.sendMessage(MessageService.color(extra));
+                msg.send(sender, "cmd.status.extra", nextPreparing, nextReady, nextPct);
                 return true;
             }
 
@@ -136,78 +151,24 @@ public final class MineHuntCommand implements CommandExecutor, TabCompleter {
                 if (!guard.requirePlayer(sender)) return true;
                 Player p = (Player) sender;
 
-                boolean wantSpectator = false;
-                PlayerRole requestedRole = null;
-
-                if (args.length >= 2) {
-                    String roleArg = args[1].toLowerCase(Locale.ROOT);
-                    if (roleArg.startsWith("run")) {
-                        requestedRole = PlayerRole.RUNNER;
-                    } else if (roleArg.startsWith("hun")) {
-                        requestedRole = PlayerRole.HUNTER;
-                    } else if (roleArg.startsWith("spec")) {
-                        wantSpectator = true;
-                    } else {
-                        msg.send(p, "cmd.join.usage");
-                        return true;
-                    }
-                }
-
-                GameState st = game.getState();
-
-                if (wantSpectator) {
-                    if (game.getState() == GameState.RUNNING && playerRoleManager.isParticipant(p.getUniqueId())) {
-                        PlayerRole currentRole = playerRoleManager.getRole(p.getUniqueId());
-                        playerRoleManager.eliminateAndCheckEnd(p.getUniqueId(), currentRole, p, p.getName() + "已放弃游戏 转为旁观者");
-                        msg.send(p, "cmd.join.spectator.running");
-                        return true;
-                    }
-
-                    playerRoleManager.setRole(p, PlayerRole.SPECTATOR);
-
-                    if (st == GameState.LOBBY || st == GameState.COUNTDOWN) {
-                        game.onTeamsChanged();
-                        game.onOnlineCountChanged(Bukkit.getOnlinePlayers().size());
-                        msg.send(p, "cmd.join.spectator.after_clear");
-                    } else if (st == GameState.RUNNING) {
-                        msg.send(p, "cmd.join.spectator.running");
-                    } else {
-                        msg.send(p, "cmd.join.spectator.ok");
-                    }
+                PlayerRole requested = args.length == 2 ? switch (args[1].toLowerCase(Locale.ROOT)) {
+                    case "runner", "r" -> PlayerRole.RUNNER;
+                    case "hunter", "h" -> PlayerRole.HUNTER;
+                    case "spectator", "spec", "s" -> PlayerRole.SPECTATOR;
+                    default -> null;
+                } : null;
+                if (args.length > 1 && requested == null) {
+                    msg.send(p, "cmd.join.usage");
                     return true;
                 }
-
-                if (game.isRolesLocked()) {
-                    boolean canLateJoin = (game.getState() == GameState.RUNNING)
-                            && game.isLateJoinAllowed()
-                            && !playerRoleManager.isParticipant(p.getUniqueId());
-
-                    if (!canLateJoin) {
-                        msg.send(p, "cmd.join.locked");
-                        return true;
-                    }
-                }
-
-                if (requestedRole == PlayerRole.HUNTER || requestedRole == PlayerRole.RUNNER) {
-                    playerRoleManager.setRole(p, requestedRole);
-                    game.onTeamsChanged();
-                    game.onOnlineCountChanged(Bukkit.getOnlinePlayers().size());
-                    msg.send(p, "cmd.join.ok", requestedRole.name());
-                    return true;
-                }
-
-                PlayerRole balanced = playerRoleManager.pickBalancedRole();
-                playerRoleManager.setRole(p, balanced);
-
-                game.onTeamsChanged();
-                game.onOnlineCountChanged(Bukkit.getOnlinePlayers().size());
-
-                msg.send(p, "cmd.join.ok", balanced.name());
+                var result = joinService.join(p, requested);
+                msg.send(p, result.messageKey(), result.args());
                 return true;
             }
 
             case "lockroles": {
                 if (!guard.requireAdmin(sender)) return true;
+                if (!guard.requireState(sender, GameState.LOBBY, GameState.COUNTDOWN, GameState.RUNNING)) return true;
                 if (args.length < 2) {
                     msg.send(sender, "cmd.lockroles.usage");
                     return true;
@@ -250,9 +211,14 @@ public final class MineHuntCommand implements CommandExecutor, TabCompleter {
                 cfg.set("lobby.spawn.x", loc.getX());
                 cfg.set("lobby.spawn.y", loc.getY());
                 cfg.set("lobby.spawn.z", loc.getZ());
-                plugin.saveConfig();
-
-                this.settings = SettingsLoader.load(plugin);
+                try {
+                    plugin.saveConfig();
+                    plugin.reloadSettingsOnly();
+                } catch (RuntimeException ex) {
+                    plugin.getLogger().log(java.util.logging.Level.WARNING, "Failed to update lobby spawn", ex);
+                    msg.send(sender, "cmd.reload.fail", ex.getMessage());
+                    return true;
+                }
 
                 msg.send(sender, "cmd.setlobby.ok", w.getName(), loc.getBlockX(), loc.getBlockY(), loc.getBlockZ());
                 return true;
@@ -261,8 +227,6 @@ public final class MineHuntCommand implements CommandExecutor, TabCompleter {
             case "goto": {
                 if (!guard.requirePlayer(sender)) return true;
                 if (!guard.requireAdmin(sender)) return true;
-                if (guard.blockIfResetting(sender)) return true;
-
                 Player p = (Player) sender;
 
                 if (args.length < 2) {
@@ -272,6 +236,11 @@ public final class MineHuntCommand implements CommandExecutor, TabCompleter {
 
                 String which = args[1].toLowerCase(Locale.ROOT);
                 String base = settings.gameWorld;
+                if (guard.isNextWorld(which, base)) {
+                    msg.send(p, "cmd.goto.blocked_next");
+                    return true;
+                }
+                if (guard.blockIfResetting(sender)) return true;
                 World target = switch (which) {
                     case "lobby" -> Bukkit.getWorld(settings.lobbyWorld);
                     case "game" -> Bukkit.getWorld(base);
@@ -289,10 +258,10 @@ public final class MineHuntCommand implements CommandExecutor, TabCompleter {
                     Location targetLoc = "lobby".equals(which)
                             ? settings.getLobbySpawn(target)
                             : target.getSpawnLocation();
-                    p.teleport(targetLoc);
-                    msg.send(p, "cmd.goto.ok", target.getName());
-                } catch (Throwable ex) {
-                    msg.send(p, "cmd.goto.no_world", which);
+                    if (guard.isNextWorld(target.getName(), base)) msg.send(p, "cmd.goto.blocked_next");
+                    else msg.send(p, playerRoleManager.safeTeleport(p, targetLoc) ? "cmd.goto.ok" : "cmd.goto.failed", target.getName());
+                } catch (RuntimeException ex) {
+                    msg.send(p, "cmd.goto.failed", which);
                 }
                 return true;
             }
@@ -317,14 +286,18 @@ public final class MineHuntCommand implements CommandExecutor, TabCompleter {
 
     private void sendHelp(CommandSender to, String label) {
         msg.send(to, "cmd.help.header");
+        msg.send(to, "cmd.help.help", "/" + label + " help");
+        msg.send(to, "cmd.help.join", "/" + label + " join [runner|hunter|spectator]");
+        if (!to.hasPermission("minehunt.admin")) return;
+        msg.send(to, "cmd.help.reload", "/" + label + " reload");
         msg.send(to, "cmd.help.start", "/" + label + " start");
         msg.send(to, "cmd.help.forcestart", "/" + label + " forcestart");
         msg.send(to, "cmd.help.end", "/" + label + " end");
         msg.send(to, "cmd.help.status", "/" + label + " status");
-        msg.send(to, "cmd.help.join", "/" + label + " join <runner|hunter|spectator>");
         msg.send(to, "cmd.help.lock", "/" + label + " lockroles <on|off>");
         msg.send(to, "cmd.help.lobby", "/" + label + " setlobby");
         msg.send(to, "cmd.help.goto", "/" + label + " goto <lobby|game|nether|end|world>");
+        msg.send(to, "cmd.help.reset", "/" + label + " reset");
         msg.send(to, "cmd.help.wait", "/" + label + " wait");
     }
 
@@ -336,10 +309,14 @@ public final class MineHuntCommand implements CommandExecutor, TabCompleter {
 
         if (args.length == 1) {
             List<String> subs = isAdmin ? SUB_COMMANDS_ADMIN : SUB_COMMANDS_PLAYER;
-            return StringUtil.copyPartialMatches(args[0], subs, result);
+            StringUtil.copyPartialMatches(args[0], subs, result);
+            if (!(sender instanceof Player)) result.removeAll(List.of("join", "setlobby", "goto"));
+            return result;
         }
 
+        if (args.length == 0) return List.of();
         String sub = args[0].toLowerCase(Locale.ROOT);
+        if (!(sender instanceof Player) && (sub.equals("join") || sub.equals("goto"))) return List.of();
         switch (sub) {
             case "join":
                 if (args.length == 2) {
@@ -362,7 +339,7 @@ public final class MineHuntCommand implements CommandExecutor, TabCompleter {
                     StringUtil.copyPartialMatches(args[1], TARGETS_BASE, result);
                     for (World w : Bukkit.getWorlds()) {
                         String name = w.getName();
-                        if (StringUtil.startsWithIgnoreCase(name, args[1])) {
+                        if (!guard.isNextWorld(name, settingsProvider.get().gameWorld) && StringUtil.startsWithIgnoreCase(name, args[1])) {
                             result.add(name);
                         }
                     }

@@ -3,9 +3,9 @@ menu:
   cooldownMillis: 1000
   updateTicks: 20
   sounds:
-    open: UI_BUTTON_CLICK
-    click: UI_BUTTON_CLICK
-    deny: BLOCK_NOTE_BLOCK_BASS
+    open: "minecraft:ui.button.click"
+    click: "minecraft:ui.button.click"
+    deny: "minecraft:block.note_block.bass"
   lobbyItem:
     enabled: true
     slot: 4

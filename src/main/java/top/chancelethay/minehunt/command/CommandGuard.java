@@ -54,11 +54,18 @@ public final class CommandGuard {
 
     /** 检查地图是否正在重置中 */
     public boolean blockIfResetting(CommandSender sender) {
-        if (worlds.isResetting()) {
+        if (worlds.isResetting() || game.getState() == GameState.RESETTING) {
             msg.send(sender, "guard.resetting");
             return true;
         }
         return false;
+    }
+
+    public boolean isNextWorld(String name, String base) {
+        String lower = name.toLowerCase(java.util.Locale.ROOT);
+        return lower.startsWith(base.toLowerCase(java.util.Locale.ROOT) + "_next")
+                || ((worlds.isNextPreparing() || worlds.isResetting() || game.getState() == GameState.RESETTING)
+                && lower.contains("_next"));
     }
 
     /** 检查指定权限节点 */

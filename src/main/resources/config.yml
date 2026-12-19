@@ -1,5 +1,7 @@
 lobby:
   world: "world"
+  # 大厅虚空救援的 Y 坐标阈值，范围 -256 至 320
+  voidRescueY: -10
   spawn:
     enabled: false
     x: 0.5
@@ -9,12 +11,27 @@ lobby:
     fixedPitch: 0.0
 
 game:
+  # 仅可使用 1 至 48 位英文字母、数字、下划线和短横线。所有派生世界都必须与大厅和原版世界分开。
   world: "minehunt_game"
   disconnectGraceSeconds: 120
   disablePrivateChat: true
+  # 伤害倍率为 0 至 1，0.3 表示保留 30% 伤害
+  blockExplosionDamageMultiplier: 0.3
+  lavaDamageMultiplier: 0.7
+  # 猪灵以物易物的末影珍珠概率，范围 0 至 1
+  piglinPearlBoostEnabled: true
+  piglinPearlChance: 0.15
+
+compass:
+  # 指南针操作冷却时间（毫秒），范围 100 至 10000
+  cooldownMillis: 350
 
 auto:
+  # 开局时锁定队伍，玩家加入时自动分配阵营
+  lockRolesOnStart: true
+  assignOnJoin: true
   minPlayers: 2
+  # 自动开始倒计时（秒），范围 5 至 3600
   countdownSeconds: 90
 
 reset:
@@ -30,7 +47,10 @@ scatter:
 
 world:
   preloadRadiusBlocks: 640
+  # 世界边界半径（格）
   worldBorderSize: 5760
+  # 游戏世界难度：peaceful / easy / normal / hard。默认 normal（和平模式下不刷怪，请勿设为 peaceful）
+  difficulty: normal
 
 messages:
   prefix: "&7[&aMineHunt&7]&r "

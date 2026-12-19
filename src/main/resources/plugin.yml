@@ -1,12 +1,12 @@
 name: MineHunt
 main: top.chancelethay.minehunt.MineHuntPlugin
 version: 1.0.0
-api-version: '1.21'
+api-version: '26.3'
 author: chancelethay
 commands:
   minehunt:
     description: MineHunt main command
-    usage: /minehunt <join|leave|role|start|stop|status|setlobby>
+    usage: /minehunt <help|start|forcestart|end|status|join|lockroles|setlobby|goto|wait|reload|reset>
     aliases: [mh]
 permissions:
   minehunt.play:
@@ -15,4 +15,4 @@ permissions:
     default: true
   minehunt.admin:
     default: op
-softdepend: ["PlaceholderAPI"]
+softdepend: ["PlaceholderAPI", "Chunky"]

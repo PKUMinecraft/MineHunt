@@ -4,7 +4,9 @@ import org.bukkit.Bukkit;
 import org.bukkit.ChatColor;
 import org.bukkit.command.CommandSender;
 import org.bukkit.plugin.Plugin;
+import org.yaml.snakeyaml.LoaderOptions;
 import org.yaml.snakeyaml.Yaml;
+import org.yaml.snakeyaml.constructor.SafeConstructor;
 import net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer;
 import org.bukkit.entity.Player;
 
@@ -30,8 +32,6 @@ public final class MessageService {
     private Map<String, Object> curr = new HashMap<>();
     private Map<String, Object> fallback = new HashMap<>();
 
-    private static final LegacyComponentSerializer LEGACY_SERIALIZER = LegacyComponentSerializer.legacySection();
-
     public MessageService(Plugin plugin, String prefix, String locale) {
         this.plugin = plugin;
         this.log = plugin.getLogger();
@@ -46,16 +46,21 @@ public final class MessageService {
      * 否则回退 {@code zh_CN}），缺失的键将自动从回退表中查找。
      */
     public void reload(String newPrefix, String newLocale) {
-        if (newPrefix != null) this.prefix = color(newPrefix);
-        if (newLocale != null) this.locale = newLocale;
+        prepareReload(newPrefix, newLocale).run();
+    }
 
-        this.curr = loadAndColorize(this.locale);
-
-        String fbLocale = "zh_CN";
-        if (fbLocale.equalsIgnoreCase(this.locale)) {
-            fbLocale = "en_US";
-        }
-        this.fallback = loadAndColorize(fbLocale);
+    /** 先读完两份语言包。调用方可等主配置和菜单也校验通过后再发布。 */
+    public Runnable prepareReload(String newPrefix, String newLocale) {
+        String nextLocale = newLocale == null ? locale : newLocale;
+        String nextPrefix = newPrefix == null ? prefix : color(newPrefix);
+        var next = loadLangYaml(nextLocale);
+        var backup = loadLangYaml("zh_CN".equalsIgnoreCase(nextLocale) ? "en_US" : "zh_CN");
+        return () -> {
+            prefix = nextPrefix;
+            locale = nextLocale;
+            curr = next;
+            fallback = backup;
+        };
     }
 
     // ---------------- 发送接口 ----------------
@@ -66,12 +71,22 @@ public final class MessageService {
         Bukkit.broadcastMessage(prefix + txt);
     }
 
+    public void broadcastTo(Collection<? extends Player> players, String key, Object... args) {
+        String txt = tr(key, args);
+        if (txt == null || txt.isEmpty()) return;
+        String message = prefix + txt;
+        for (Player player : players) {
+            if (player != null) player.sendMessage(message);
+        }
+    }
+
     public void broadcastList(String key, Object... args) {
         Object raw = getRaw(key);
         if (raw == null) return;
 
-        if (raw instanceof List<?>) {
-            for (Object lineObj : (List<?>) raw) {
+        if (raw instanceof List<?> lines) {
+            args = messageArgs(key, args);
+            for (Object lineObj : lines) {
                 String line = String.valueOf(lineObj);
                 String formatted = format(line, args);
                 Bukkit.broadcastMessage(prefix + formatted);
@@ -93,7 +108,7 @@ public final class MessageService {
         String txt = tr(key, args);
         if (txt == null || txt.isEmpty()) return;
         String legacyMsg = prefix + txt;
-        to.sendActionBar(LEGACY_SERIALIZER.deserialize(legacyMsg));
+        to.sendActionBar(LegacyComponentSerializer.legacySection().deserialize(legacyMsg));
     }
 
     /**
@@ -104,7 +119,15 @@ public final class MessageService {
     public String tr(String key, Object... args) {
         String raw = getString(key);
         if (raw == null) return key;
-        return format(raw, args);
+        return format(raw, messageArgs(key, args));
+    }
+
+    private Object[] messageArgs(String key, Object[] args) {
+        // 兼容旧版无参规则广播，显式传入的半径优先。
+        if ("rules.announce".equals(key) && (args == null || args.length == 0)) {
+            return new Object[]{SettingsLoader.worldBorderRadius(plugin.getConfig(), log)};
+        }
+        return args;
     }
 
     // ---------------- 内部工具 ----------------
@@ -123,44 +146,44 @@ public final class MessageService {
         return out;
     }
 
-    private Map<String, Object> loadAndColorize(String locale) {
-        Map<?, Object> rawMap = loadLangYaml(locale);
-        Map<String, Object> flatMap = new HashMap<>();
-
-        flattenMap("", rawMap, flatMap);
-
-        colorizeMap(flatMap);
-        return flatMap;
+    /** 使用与运行时相同的点路径和颜色处理，空文件或纯注释返回空表。 */
+    public static Map<String, Object> parseYaml(Reader reader) {
+        Object root = new Yaml(new SafeConstructor(new LoaderOptions())).load(reader);
+        if (root == null) return Collections.emptyMap();
+        if (!(root instanceof Map<?, ?> map)) throw new IllegalArgumentException("Expected a language mapping");
+        Map<String, Object> flat = new HashMap<>();
+        flattenMap("", map, flat);
+        colorizeMap(flat);
+        return flat;
     }
 
-    @SuppressWarnings("unchecked")
-    private void flattenMap(String prefix, Map<?, Object> source, Map<String, Object> dest) {
-        for (Map.Entry<?, Object> entry : source.entrySet()) {
-            String keyPart = String.valueOf(entry.getKey());
-            String key = prefix.isEmpty() ? keyPart : prefix + "." + keyPart;
-            Object val = entry.getValue();
-
-            if (val instanceof Map) {
-                flattenMap(key, (Map<?, Object>) val, dest);
+    private static void flattenMap(String prefix, Map<?, ?> source, Map<String, Object> dest) {
+        for (var entry : source.entrySet()) {
+            String part = String.valueOf(entry.getKey());
+            // 兼容磁盘上旧语言包被 YAML 1.1 解析为布尔值的键。
+            if (entry.getKey() instanceof Boolean flag) {
+                if ("cmd.lockroles".equals(prefix)) part = flag ? "on" : "off";
+                if ("guard".equals(prefix) && !flag) part = "no";
+            }
+            if ("menu.locked".equals(prefix) || "menu.latejoin".equals(prefix)) {
+                if ("true".equals(part)) part = "enabled";
+                if ("false".equals(part)) part = "disabled";
+            }
+            String key = prefix.isEmpty() ? part : prefix + "." + part;
+            if (entry.getValue() instanceof Map<?, ?> child) {
+                flattenMap(key, child, dest);
             } else {
-                dest.put(key, val);
+                dest.put(key, entry.getValue());
             }
         }
     }
 
-    @SuppressWarnings("unchecked")
-    private void colorizeMap(Map<String, Object> map) {
-        for (Map.Entry<String, Object> entry : map.entrySet()) {
-            Object val = entry.getValue();
-            if (val instanceof String) {
-                entry.setValue(color((String) val));
-            } else if (val instanceof List) {
-                List<String> list = (List<String>) val;
-                for (int i = 0; i < list.size(); i++) {
-                    list.set(i, color(list.get(i)));
-                }
-            }
-        }
+    private static void colorizeMap(Map<String, Object> map) {
+        map.replaceAll((key, value) -> switch (value) {
+            case String s -> color(s);
+            case List<?> lines -> lines.stream().map(String::valueOf).map(MessageService::color).toList();
+            case null, default -> value;
+        });
     }
 
     private Object getRaw(String path) {
@@ -186,16 +209,23 @@ public final class MessageService {
         return root.get(path);
     }
 
-    private Map<?, Object> loadLangYaml(String locale) {
+    private Map<String, Object> loadLangYaml(String locale) {
+        // 升级时保留用户文案，新增键由随包语言文件补齐。
+        Map<String, Object> merged = new HashMap<>();
+        try (InputStream bundled = plugin.getResource("lang/" + locale + ".yml")) {
+            if (bundled != null) merged.putAll(parseYaml(new InputStreamReader(bundled, StandardCharsets.UTF_8)));
+        } catch (Exception ex) {
+            log.warning("[Lang] Failed to load bundled " + locale + ": " + ex.getMessage());
+        }
         File f = new File(plugin.getDataFolder(), "lang" + File.separator + locale + ".yml");
-        if (!f.exists()) return Collections.emptyMap();
+        if (!f.exists()) return merged;
         try (InputStream in = new FileInputStream(f);
              InputStreamReader r = new InputStreamReader(in, StandardCharsets.UTF_8)) {
-            return new Yaml().load(r);
+            merged.putAll(parseYaml(r));
         } catch (Exception e) {
-            log.severe("[Lang] Failed to load " + f.getName() + ": " + e.getMessage());
-            return Collections.emptyMap();
+            throw new IllegalArgumentException("Invalid " + f.getName() + ": " + e.getMessage(), e);
         }
+        return merged;
     }
 
     private void ensureBundledLangFiles() {

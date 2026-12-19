@@ -1,5 +1,6 @@
 package top.chancelethay.minehunt.utils;
 
+import org.bukkit.Difficulty;
 import org.bukkit.Location;
 import org.bukkit.World;
 
@@ -43,11 +44,18 @@ public final class Settings {
     // 性能优化
     public final int worldPreloadRadiusBlocks;
     public final int worldBorderSize;
+    public final Difficulty gameDifficulty;
 
     public final boolean useExternalChat;
     public final boolean useExternalTab;
 
     public final boolean disablePrivateChat;
+    public final int lobbyVoidRescueY;
+    public final double blockExplosionDamageMultiplier;
+    public final double lavaDamageMultiplier;
+    public final boolean piglinPearlBoostEnabled;
+    public final double piglinPearlChance;
+    public final long compassCooldownMillis;
 
     public Settings(
             String lobbyWorld,
@@ -74,9 +82,33 @@ public final class Settings {
             int scatterMaxTries,
             int worldPreloadRadiusBlocks,
             int worldBorderSize,
+            Difficulty gameDifficulty,
             boolean useExternalChat,
             boolean useExternalTab,
             boolean disablePrivateChat
+    ) {
+        this(lobbyWorld, gameWorld, disconnectGraceSeconds, autoLockRolesOnStart,
+                postgameSendBackDelaySec, resetBlockStartWhileResetting, resetRandomSeedEachRound,
+                autoStartMinPlayers, autoStartCountdownSec, autoAssignOnJoin, lobbySpawnEnabled,
+                lobbySpawnX, lobbySpawnY, lobbySpawnZ, lobbyFixedYaw, lobbyFixedPitch,
+                messagesPrefix, localeTag, runnerRingRadius, runnerRingJitter,
+                hunterCenterScatterRadius, scatterMaxTries, worldPreloadRadiusBlocks, worldBorderSize,
+                gameDifficulty, useExternalChat, useExternalTab, disablePrivateChat,
+                -10, 0.3, 0.7, true, 0.15, 350L);
+    }
+
+    public Settings(
+            String lobbyWorld, String gameWorld, int disconnectGraceSeconds,
+            boolean autoLockRolesOnStart, int postgameSendBackDelaySec,
+            boolean resetBlockStartWhileResetting, boolean resetRandomSeedEachRound,
+            int autoStartMinPlayers, int autoStartCountdownSec, boolean autoAssignOnJoin,
+            boolean lobbySpawnEnabled, double lobbySpawnX, double lobbySpawnY, double lobbySpawnZ,
+            float lobbyFixedYaw, float lobbyFixedPitch, String messagesPrefix, String localeTag,
+            int runnerRingRadius, int runnerRingJitter, int hunterCenterScatterRadius, int scatterMaxTries,
+            int worldPreloadRadiusBlocks, int worldBorderSize, Difficulty gameDifficulty,
+            boolean useExternalChat, boolean useExternalTab, boolean disablePrivateChat,
+            int lobbyVoidRescueY, double blockExplosionDamageMultiplier, double lavaDamageMultiplier,
+            boolean piglinPearlBoostEnabled, double piglinPearlChance, long compassCooldownMillis
     ) {
         this.lobbyWorld = lobbyWorld;
         this.gameWorld = gameWorld;
@@ -106,10 +138,29 @@ public final class Settings {
 
         this.worldPreloadRadiusBlocks = worldPreloadRadiusBlocks;
         this.worldBorderSize = worldBorderSize;
+        this.gameDifficulty = (gameDifficulty == null) ? Difficulty.NORMAL : gameDifficulty;
         this.useExternalChat = useExternalChat;
         this.useExternalTab = useExternalTab;
 
         this.disablePrivateChat = disablePrivateChat;
+        this.lobbyVoidRescueY = lobbyVoidRescueY;
+        this.blockExplosionDamageMultiplier = blockExplosionDamageMultiplier;
+        this.lavaDamageMultiplier = lavaDamageMultiplier;
+        this.piglinPearlBoostEnabled = piglinPearlBoostEnabled;
+        this.piglinPearlChance = piglinPearlChance;
+        this.compassCooldownMillis = compassCooldownMillis;
+    }
+
+    public boolean isManagedGameWorld(String worldName) {
+        return matchesDimension(gameWorld, worldName);
+    }
+
+    public boolean isManagedNextWorld(String worldName) {
+        return matchesDimension(gameWorld + "_next", worldName);
+    }
+
+    private static boolean matchesDimension(String base, String name) {
+        return base.equals(name) || (base + "_nether").equals(name) || (base + "_the_end").equals(name);
     }
 
     /**

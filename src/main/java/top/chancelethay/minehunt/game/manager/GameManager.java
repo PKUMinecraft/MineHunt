@@ -3,7 +3,7 @@ package top.chancelethay.minehunt.game.manager;
 import org.bukkit.*;
 import org.bukkit.entity.Player;
 import org.bukkit.scheduler.BukkitTask;
-import org.bukkit.scheduler.BukkitRunnable;
+import top.chancelethay.minehunt.utils.SettingsProvider;
 import top.chancelethay.minehunt.utils.Settings;
 import top.chancelethay.minehunt.game.GameState;
 import top.chancelethay.minehunt.game.PlayerRole;
@@ -18,6 +18,9 @@ import top.chancelethay.minehunt.utils.Tasks;
 import java.util.UUID;
 import java.util.LinkedList;
 import java.util.Queue;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.logging.Level;
 
 /**
  * 游戏主控制器
@@ -26,7 +29,7 @@ import java.util.Queue;
  */
 public final class GameManager {
 
-    private final Settings settings;
+    private final SettingsProvider settingsProvider;
     private final MessageService msg;
     private final GameWorldManager gameWorldManager;
     private final Tasks tasks;
@@ -45,16 +48,22 @@ public final class GameManager {
     private int countdownLeft = 0;
     private long roundStartMillis = 0L;
     private BukkitTask disconnectWatchdog;
-    private boolean autoStartArmed = true;
+    // 指南针 PDC 可跨重启保留，不能每次启用都从第 1 局开始编号。
+    private final AtomicLong roundId = new AtomicLong(System.currentTimeMillis());
+    private BukkitTask postgameDelay;
+    private BukkitTask batchTask;
+    private BukkitTask rulesTask;
+    private volatile boolean stopped;
+    private long queuedTeamCheck = -1;
 
-    public GameManager(Settings settings,
+    public GameManager(SettingsProvider settingsProvider,
                        MessageService msg,
                        GameWorldManager gameWorldManager,
                        Tasks tasks,
                        SpawnScatterManager spawnScatterManager,
                        TrackingListener trackingListener,
                        PlayerRoleManager playerRoleManager) {
-        this.settings = settings;
+        this.settingsProvider = settingsProvider;
         this.msg = msg;
         this.gameWorldManager = gameWorldManager;
         this.tasks = tasks;
@@ -79,6 +88,12 @@ public final class GameManager {
         this.lobbyMenuService = lobbyMenuService;
     }
 
+    void restoreLobbyItem(Player p) {
+        if (lobbyMenuService != null && p.isOnline() && p.getWorld().getName().equals(settingsProvider.get().lobbyWorld)) {
+            lobbyMenuService.giveLobbyItem(p);
+        }
+    }
+
     public GameState getState() {
         return state;
     }
@@ -88,7 +103,7 @@ public final class GameManager {
     }
 
     public void lockRoles(boolean on) {
-        this.rolesLocked = on;
+        if (state != GameState.STARTING) rolesLocked = on;
     }
 
     public int getCountdownLeft() {
@@ -99,450 +114,348 @@ public final class GameManager {
         return roundStartMillis;
     }
 
-    /* ==============================================================================================================
-     * 游戏流程控制：开始
-     * =========================================================================================================== */
+    public long getRoundId() { return roundId.get(); }
 
-    /**
-     * 尝试进入开局倒计时。
-     *
-     * <p>需当前为 {@code LOBBY}、世界未在重置、且满足 {@link #canStartNow()}。倒计时期间每秒检查一次开局条件，
-     * 条件不再满足则取消并回到 {@code LOBBY}；倒计时归零后调用 {@link #doBeginRunning}。
-     */
+    private void transitionTo(GameState next) {
+        state = next;
+        playerRoleManager.refreshBoard();
+    }
+
+    private boolean current(long expectedRound, GameState expectedState) {
+        return !stopped && roundId.get() == expectedRound && state == expectedState;
+    }
+
+    private boolean ready(boolean forced) {
+        Settings s = settingsProvider.get();
+        if (stopped || gameWorldManager.isResetting() || Bukkit.getWorld(s.gameWorld) == null
+                || Bukkit.getWorld(s.gameWorld + "_nether") == null
+                || Bukkit.getWorld(s.gameWorld + "_the_end") == null) return false;
+        int runners = playerRoleManager.getOnlineRunners().size();
+        int hunters = playerRoleManager.getOnlineHunters().size();
+        return runners > 0 && hunters > 0 && (forced || runners + hunters >= s.autoStartMinPlayers);
+    }
+
+    public boolean canStartNow() { return ready(false); }
+
     public void start() {
         if (state != GameState.LOBBY) {
             msg.broadcast("game.already");
             return;
         }
-
-        if (gameWorldManager.isResetting() && settings.resetBlockStartWhileResetting) {
-            msg.broadcast("game.resetting");
-            return;
-        }
-
         if (!canStartNow()) {
             msg.broadcast("game.start.invalid");
             return;
         }
-
-        this.countdownLeft = Math.max(5, settings.autoStartCountdownSec);
-
-        state = GameState.COUNTDOWN;
+        countdownLeft = settingsProvider.get().autoStartCountdownSec;
+        transitionTo(GameState.COUNTDOWN);
         msg.broadcast("game.starting", countdownLeft);
-
         countdownTask = tasks.repeat(() -> {
-            countdownLeft--;
-
+            if (state != GameState.COUNTDOWN) return;
             if (!canStartNow()) {
-                tasks.cancel(countdownTask);
-                countdownTask = null;
-                state = GameState.LOBBY;
-                msg.broadcast("game.countdown.cancelled");
-                return;
-            }
-
-            if (countdownLeft > 0) {
-                if (countdownLeft == 60 || countdownLeft == 30
-                        || countdownLeft == 10 || (countdownLeft <= 5 && countdownLeft >= 1)) {
-                    msg.broadcast("game.countdown.countdown", countdownLeft);
-                }
-            }
-            else {
+                cancelStartOrCountdown();
+            } else if (--countdownLeft <= 0) {
                 tasks.cancel(countdownTask);
                 countdownTask = null;
                 doBeginRunning(false);
+            } else if (countdownLeft == 60 || countdownLeft == 30 || countdownLeft == 10 || countdownLeft <= 5) {
+                msg.broadcast("game.countdown.countdown", countdownLeft);
             }
         }, 20L, 20L);
     }
 
     public void extendCountdown(int seconds) {
         if (state != GameState.COUNTDOWN) return;
-        this.countdownLeft += seconds;
+        countdownLeft += seconds;
         msg.broadcast("game.countdown.extended", seconds, countdownLeft);
     }
 
-    /**
-     * 执行正式开局逻辑。
-     * 包括应用世界规则、角色传送和状态切换。
-     */
-    private void doBeginRunning(boolean forced) {
-        if (settings.autoLockRolesOnStart) {
-            rolesLocked = true;
-        }
-        ending = false;
-
-        World gameWorld = Bukkit.getWorld(settings.gameWorld);
-        if (gameWorld != null) {
-            gameWorld.setTime(0L);
-            gameWorld.setStorm(false);
-            gameWorld.setThundering(false);
-
-            int clearDuration = 12000 + java.util.concurrent.ThreadLocalRandom.current().nextInt(168000);
-            gameWorld.setClearWeatherDuration(clearDuration);
-
-            int thunderDelay = 120000 + java.util.concurrent.ThreadLocalRandom.current().nextInt(156000);
-            gameWorld.setThunderDuration(thunderDelay);
-
-            gameWorld.setGameRule(GameRules.LOCATOR_BAR, false);
-            gameWorld.setGameRule(GameRules.SPECTATORS_GENERATE_CHUNKS, false);
-            WorldBorder border = gameWorld.getWorldBorder();
-            border.setCenter(0.0, 0.0);
-            border.setSize(settings.worldBorderSize * 2);
-
-            for (String suffix : new String[]{"_nether", "_the_end"}) {
-                World dim = Bukkit.getWorld(settings.gameWorld + suffix);
-                if (dim != null) {
-                    dim.setGameRule(GameRules.LOCATOR_BAR, false);
-                    dim.setGameRule(GameRules.SPECTATORS_GENERATE_CHUNKS, false);
-                    dim.getWorldBorder().setCenter(0.0, 0.0);
-                    dim.getWorldBorder().setSize(settings.worldBorderSize * 2);
-                }
-            }
-        }
-
-        for (Player p : Bukkit.getOnlinePlayers()) {
-            UUID pid = p.getUniqueId();
-            PlayerRole current = playerRoleManager.getRole(pid);
-
-            if (current == PlayerRole.HUNTER
-                    || current == PlayerRole.RUNNER
-                    || current == PlayerRole.SPECTATOR) {
-                playerRoleManager.setRole(p, current, false);
-            } else {
-                playerRoleManager.setRole(p, PlayerRole.LOBBY, false);
-            }
-        }
-
-        playerRoleManager.refreshBoard();
-
-        msg.broadcast("game.starting", 0);
-
-        spawnScatterManager.performSpawnsAsync(gameWorld, () -> {
-            state = GameState.RUNNING;
-            roundStartMillis = System.currentTimeMillis();
-
-            if (disconnectWatchdog != null) tasks.cancel(disconnectWatchdog);
-            disconnectWatchdog = tasks.repeat(() -> {
-                if (state == GameState.RUNNING) {
-                    playerRoleManager.checkTimeouts();
-                } else {
-                    tasks.cancel(disconnectWatchdog);
-                    disconnectWatchdog = null;
-                }
-            }, 20L, 20L);
-
-            for (Player p : Bukkit.getOnlinePlayers()) {
-                playerRoleManager.applyGameStartAttributes(p);
-            }
-
-            msg.broadcast(forced ? "forcestart.begun" : "game.begun");
-
-            tasks.later(() -> {
-                if (state == GameState.RUNNING) {
-                    msg.broadcastList("rules.announce");
-                }
-            }, 200L);
-        });
-    }
-
-    /**
-     * 强制立即开始游戏。
-     */
     public void forceBeginRound() {
-        GameState st = this.state;
-        if (st != GameState.LOBBY && st != GameState.COUNTDOWN) {
+        if (state != GameState.LOBBY && state != GameState.COUNTDOWN) {
+            msg.broadcast("game.already");
             return;
         }
-
-        if (countdownTask != null) {
-            try { countdownTask.cancel(); } catch (Throwable ignored) {}
-            countdownTask = null;
+        if (!ready(true)) {
+            msg.broadcast("game.start.invalid");
+            return;
         }
-
+        tasks.cancel(countdownTask);
+        countdownTask = null;
+        countdownLeft = 0;
         doBeginRunning(true);
     }
 
-    /* ==============================================================================================================
-     * 游戏流程控制：结束
-     * =========================================================================================================== */
-
-    /** {@link #tryEnd(WinReason, Location)} 的便捷重载，不带上下文位置。 */
-    public void tryEnd(WinReason reason) {
-        tryEnd(reason, null);
-    }
-
-    /**
-     * 幂等的结束触发器：仅在 {@code RUNNING}/{@code COUNTDOWN} 阶段有效，
-     * 通过 {@code ending} 标志保证一局只会真正结束一次，随后切回主线程执行 {@link #end}。
-     *
-     * @param reason     结束原因（决定获胜方与文案）
-     * @param contextLoc 触发结束时的相关位置（如猎人获胜时最后一名逃亡者的死亡点），用于赛后旁观视角，可为 {@code null}
-     */
-    public void tryEnd(WinReason reason, Location contextLoc) {
-        GameState st = this.state;
-        if (st != GameState.RUNNING && st != GameState.COUNTDOWN) return;
-        if (this.ending) {return;}
-        this.ending = true;
-        tasks.run(() -> end(reason, contextLoc));
-    }
-
-    /**
-     * 处理游戏结束逻辑。
-     */
-    public void end(WinReason reason, Location contextLoc) {
-        if (state != GameState.RUNNING && state != GameState.COUNTDOWN) return;
-
-        if (state == GameState.COUNTDOWN && countdownTask != null) {
-            tasks.cancel(countdownTask);
-            countdownTask = null;
-        }
-
-        try { if (trackingListener != null) trackingListener.onRoundEnd(); } catch (Throwable ignored) {}
-
-        if (disconnectWatchdog != null) {
-            tasks.cancel(disconnectWatchdog);
-            disconnectWatchdog = null;
-        }
-
-        if (statsService != null && playerRoleManager != null) {
-            statsService.recordRoundEnd(new java.util.HashMap<>(playerRoleManager.roleOf), reason);
-        }
-
-        state = GameState.ENDED;
-        roundStartMillis = 0L;
-
-        World gw = Bukkit.getWorld(settings.gameWorld);
-        if (gw != null) {
-            gw.setGameRule(GameRules.SPECTATORS_GENERATE_CHUNKS, true);
-        }
-        for (String suffix : new String[]{"_nether", "_the_end"}) {
-            World dim = Bukkit.getWorld(settings.gameWorld + suffix);
-            if (dim != null) {
-                dim.setGameRule(GameRules.SPECTATORS_GENERATE_CHUNKS, true);
+    private void doBeginRunning(boolean forced) {
+        final long expectedRound = roundId.incrementAndGet();
+        transitionTo(GameState.STARTING);
+        Settings s = settingsProvider.get();
+        boolean lockAfterStart = rolesLocked || s.autoLockRolesOnStart;
+        rolesLocked = true;
+        ending = false;
+        try {
+            World gameWorld = Bukkit.getWorld(s.gameWorld);
+            gameWorld.setTime(0L);
+            gameWorld.setStorm(false);
+            gameWorld.setThundering(false);
+            gameWorld.setClearWeatherDuration(ThreadLocalRandom.current().nextInt(12000, 180000));
+            gameWorld.setThunderDuration(ThreadLocalRandom.current().nextInt(120000, 276000));
+            for (String suffix : new String[]{"", "_nether", "_the_end"}) {
+                World dim = Bukkit.getWorld(s.gameWorld + suffix);
+                dim.setGameRule(GameRules.LOCATOR_BAR, false);
+                dim.setGameRule(GameRules.SPECTATORS_GENERATE_CHUNKS, false);
+                WorldBorder border = dim.getWorldBorder();
+                border.setCenter(0.0, 0.0);
+                border.setSize(Math.min(2.0 * s.worldBorderSize, border.getMaxSize()));
             }
-        }
-
-        Location finalSpectateLoc = null;
-
-        if (reason == WinReason.RUNNERS_Kill_Dragon) {
-            World endWorld = Bukkit.getWorld(settings.gameWorld + "_the_end");
-            if (endWorld != null) {
-                finalSpectateLoc = new Location(endWorld, 0.5, 70.0, 0.5);
-            }
-        } else if (reason == WinReason.HUNTERS_WIN && contextLoc != null) {
-            finalSpectateLoc = contextLoc;
-        }
-
-        if (finalSpectateLoc == null) {
-            if (gw != null) {
-                finalSpectateLoc = gw.getSpawnLocation().clone();
-            }
-        }
-
-        playerRoleManager.setGlobalEndSpectateLocation(finalSpectateLoc);
-
-        if (reason == WinReason.HUNTERS_WIN) {
-            msg.broadcast("runner.all.dead");
-        } else if (reason == WinReason.Runners_Hunters_All_Gone) {
-            msg.broadcast("hunter.all.dead");
-        } else if (reason == WinReason.RUNNERS_Kill_Dragon) {
-            msg.broadcast("enderdragon.dead");
-        }
-        msg.broadcast("game.ended");
-
-        final Queue<Player> queue = new LinkedList<>(Bukkit.getOnlinePlayers());
-
-        new org.bukkit.scheduler.BukkitRunnable() {
-            @Override
-            public void run() {
-                if (queue.isEmpty()) {
-                    playerRoleManager.refreshBoard();
-                    this.cancel();
+            int radius = (int) (gameWorld.getWorldBorder().getSize() / 2.0);
+            spawnScatterManager.performSpawnsAsync(gameWorld,
+                    () -> !current(expectedRound, GameState.STARTING), () -> {
+                if (!current(expectedRound, GameState.STARTING)) return;
+                if (!ready(true)) {
+                    failStart(expectedRound, "A team or dimension disappeared during scatter");
                     return;
                 }
-
-                for (int i = 0; i < 5 && !queue.isEmpty(); i++) {
-                    Player p = queue.poll();
-                    if (p == null || !p.isOnline()) continue;
-
-                    UUID pid = p.getUniqueId();
-                    if (playerRoleManager.isParticipant(pid)) {
-                        playerRoleManager.setRole(p, PlayerRole.SPECTATOR, false);
-                    } else {
-                        playerRoleManager.setRole(p, PlayerRole.LOBBY, false);
+                playerRoleManager.snapshotRoundParticipants();
+                roundStartMillis = System.currentTimeMillis();
+                rolesLocked = lockAfterStart;
+                transitionTo(GameState.RUNNING);
+                disconnectWatchdog = tasks.repeat(() -> {
+                    if (current(expectedRound, GameState.RUNNING)) playerRoleManager.checkTimeouts();
+                }, 20L, 20L);
+                for (Player p : Bukkit.getOnlinePlayers()) {
+                    if (!current(expectedRound, GameState.RUNNING)) return;
+                    try {
+                        playerRoleManager.applyGameStartAttributes(p);
+                    } catch (RuntimeException ex) {
+                        tasks.getPlugin().getLogger().log(Level.WARNING, "Start attributes: " + p.getName(), ex);
                     }
+                }
+                msg.broadcast(forced ? "forcestart.begun" : "game.begun");
+                rulesTask = tasks.later(() -> {
+                    if (current(expectedRound, GameState.RUNNING)) msg.broadcastList("rules.announce", radius);
+                }, 200L);
+            }, reason -> failStart(expectedRound, reason));
+        } catch (RuntimeException ex) {
+            failStart(expectedRound, ex.toString());
+        }
+    }
+
+    private void failStart(long expectedRound, String reason) {
+        if (!current(expectedRound, GameState.STARTING)) return;
+        roundId.incrementAndGet();
+        tasks.getPlugin().getLogger().warning("Start failed: " + reason);
+        returnToLobby();
+        msg.broadcast("game.start.failed", reason);
+    }
+
+    public void cancelStartOrCountdown() {
+        if (state != GameState.COUNTDOWN && state != GameState.STARTING) return;
+        tasks.cancel(countdownTask);
+        countdownTask = null;
+        countdownLeft = 0;
+        roundId.incrementAndGet();
+        returnToLobby();
+        msg.broadcast("game.countdown.cancelled");
+    }
+
+    private void returnToLobby() {
+        boolean scattered = state == GameState.STARTING;
+        rolesLocked = false;
+        transitionTo(GameState.LOBBY);
+        if (!scattered) return;
+        Settings s = settingsProvider.get();
+        Location lobby = s.getLobbySpawn(Bukkit.getWorld(s.lobbyWorld));
+        for (Player p : Bukkit.getOnlinePlayers()) {
+            if (playerRoleManager.isGameWorld(p.getWorld()) && playerRoleManager.isActiveCompetitor(p.getUniqueId())) {
+                playerRoleManager.safeTeleport(p, lobby);
+            }
+        }
+    }
+
+    public void tryEnd(WinReason reason) { tryEnd(reason, null); }
+
+    public void tryEnd(WinReason reason, Location contextLoc) {
+        long expectedRound = getRoundId();
+        GameState observed = state;
+        if (observed != GameState.RUNNING && !(reason == WinReason.UNKNOWN
+                && (observed == GameState.COUNTDOWN || observed == GameState.STARTING))) return;
+        if (!Bukkit.isPrimaryThread()) {
+            tasks.run(() -> {
+                if (current(expectedRound, observed)) tryEnd(reason, contextLoc);
+            });
+            return;
+        }
+        if (observed != GameState.RUNNING) cancelStartOrCountdown();
+        else if (!ending && !stopped) endInternal(reason, contextLoc);
+    }
+
+    public void checkVictoryConditions() {
+        if (state != GameState.RUNNING || ending) return;
+        if (!playerRoleManager.hasAnyRunnerAlive()) tryEnd(WinReason.HUNTERS_WIN);
+        else if (!playerRoleManager.hasAnyHunterAlive()) tryEnd(WinReason.Runners_Hunters_All_Gone);
+    }
+
+    private void endInternal(WinReason reason, Location contextLoc) {
+        ending = true;
+        transitionTo(GameState.ENDED);
+        long expectedRound = getRoundId();
+        roundStartMillis = 0L;
+        tasks.cancel(disconnectWatchdog);
+        tasks.cancel(rulesTask);
+        if (trackingListener != null) trackingListener.onRoundEnd();
+        try {
+            if (statsService != null) statsService.recordRoundEnd(playerRoleManager.getRoundParticipantsSnapshot(), reason);
+            Settings s = settingsProvider.get();
+            for (World w : Bukkit.getWorlds()) {
+                if (s.isManagedGameWorld(w.getName())) w.setGameRule(GameRules.SPECTATORS_GENERATE_CHUNKS, true);
+            }
+            World main = Bukkit.getWorld(s.gameWorld);
+            Location view = main == null ? null : main.getSpawnLocation();
+            switch (reason) {
+                case HUNTERS_WIN -> {
+                    if (contextLoc != null) view = contextLoc;
+                    msg.broadcast("runner.all.dead");
+                }
+                case Runners_Hunters_All_Gone -> msg.broadcast("hunter.all.dead");
+                case RUNNERS_Kill_Dragon -> {
+                    World end = Bukkit.getWorld(s.gameWorld + "_the_end");
+                    if (end != null) view = new Location(end, 0.5, 70, 0.5);
+                    msg.broadcast("enderdragon.dead");
+                }
+                case UNKNOWN -> { }
+            }
+            playerRoleManager.setGlobalEndSpectateLocation(view);
+            msg.broadcast("game.ended");
+            Queue<UUID> queue = new LinkedList<>();
+            for (Player p : Bukkit.getOnlinePlayers()) {
+                if (playerRoleManager.isParticipant(p.getUniqueId())) {
+                    p.setInvulnerable(false);
+                    queue.add(p.getUniqueId());
                 }
             }
-        }.runTaskTimer(tasks.getPlugin(), 0L, 1L);
-
-        startPostgameAndReset(this::onWorldResetDone);
+            batchTask = tasks.repeat(() -> {
+                if (!current(expectedRound, GameState.ENDED)) return;
+                for (int i = 0; i < 5 && !queue.isEmpty(); i++) {
+                    Player p = Bukkit.getPlayer(queue.remove());
+                    if (p != null && !p.isDead()) playerRoleManager.setRole(p, PlayerRole.SPECTATOR, false);
+                }
+                if (queue.isEmpty()) {
+                    tasks.cancel(batchTask);
+                    playerRoleManager.refreshBoard();
+                }
+            }, 1L);
+        } finally {
+            startPostgameAndReset(expectedRound);
+        }
     }
 
-    /**
-     * 启动赛后重置流程。
-     */
-    private void startPostgameAndReset(Runnable onResetDone) {
-        int delaySec = Math.max(1, settings.postgameSendBackDelaySec);
+    private void startPostgameAndReset(long expectedRound) {
+        Settings snap = settingsProvider.get();
+        int delay = snap.postgameSendBackDelaySec;
+        msg.broadcast("game.post.reset.schedule", delay);
+        postgameDelay = tasks.later(() -> {
+            if (current(expectedRound, GameState.ENDED)) evacuateAndPromote(expectedRound);
+        }, delay * 20L);
+        prepareIfNeeded(snap);
+    }
 
-        msg.broadcast("game.post.reset.schedule", delaySec);
-
-        if (!gameWorldManager.isNextPreparing() && !gameWorldManager.isNextReady()) {
-            gameWorldManager.prepareNextWorlds(settings, settings.resetRandomSeedEachRound);
+    private void prepareIfNeeded(Settings snap) {
+        if (!gameWorldManager.isNextReady() && !gameWorldManager.isNextPreparing()) {
+            gameWorldManager.prepareNextWorlds(snap, snap.resetRandomSeedEachRound);
         }
+    }
 
-        tasks.later(() -> {
-            // 赛后旁观阶段结束：玩家被送回大厅，但下一局地图尚未就绪，进入 RESETTING 阶段。
-            state = GameState.RESETTING;
-
-            World lobbyWorld = Bukkit.getWorld(settings.lobbyWorld);
-
-            Queue<Player> queue = new LinkedList<>(Bukkit.getOnlinePlayers());
-
-            new BukkitRunnable() {
-                @Override
-                public void run() {
-                    for (int i = 0; i < 5 && !queue.isEmpty(); i++) {
-                        Player p = queue.poll();
-                        if (p == null || !p.isOnline()) continue;
-
-                        try {
-                            playerRoleManager.setRole(p, PlayerRole.LOBBY, false);
-
-                            if (lobbyWorld != null && p.getWorld() != lobbyWorld) {
-                                p.teleport(settings.getLobbySpawn(lobbyWorld));
-                            }
-                            p.setGameMode(GameMode.ADVENTURE);
-
-                        } catch (Throwable ignoredOuter) {}
-                    }
-
-                    if (queue.isEmpty()) {
-                        this.cancel();
-                        playerRoleManager.refreshBoard();
-                        gameWorldManager.promoteWhenReady(settings, onResetDone);
+    private void evacuateAndPromote(long expectedRound) {
+        tasks.cancel(batchTask);
+        transitionTo(GameState.RESETTING);
+        Settings snap = settingsProvider.get();
+        Queue<UUID> queue = new LinkedList<>();
+        for (Player p : Bukkit.getOnlinePlayers()) queue.add(p.getUniqueId());
+        batchTask = tasks.repeat(() -> {
+            if (!current(expectedRound, GameState.RESETTING)) return;
+            try {
+                World lobby = Bukkit.getWorld(snap.lobbyWorld);
+                if (lobby == null) throw new IllegalStateException("Missing lobby: " + snap.lobbyWorld);
+                for (int i = 0; i < 5 && !queue.isEmpty(); i++) {
+                    Player p = Bukkit.getPlayer(queue.remove());
+                    if (p == null) continue;
+                    if (!playerRoleManager.sendToLobby(p) || p.getWorld() != lobby) {
+                        throw new IllegalStateException("Lobby teleport failed: " + p.getName());
                     }
                 }
-            }.runTaskTimer(tasks.getPlugin(), 0L, 1L);
-
-        }, delaySec * 20L);
+                if (queue.isEmpty()) {
+                    tasks.cancel(batchTask);
+                    playerRoleManager.refreshBoard();
+                    gameWorldManager.promoteWhenReady(snap, this::onWorldResetDone, this::onWorldResetFailed);
+                }
+            } catch (RuntimeException ex) {
+                onWorldResetFailed(ex.toString());
+            }
+        }, 1L);
     }
 
-    /** 下一局世界就绪后的收尾：状态归位到 {@code LOBBY}、清理本局数据、重新分配大厅玩家并重新武装自动开局。 */
+    private void onWorldResetFailed(String reason) {
+        if (stopped || state != GameState.RESETTING) return;
+        tasks.cancel(batchTask);
+        transitionTo(GameState.RESET_FAILED);
+        tasks.getPlugin().getLogger().severe("World reset failed: " + reason);
+        msg.broadcast("game.reset.failed", reason);
+    }
+
+    public boolean retryReset() {
+        if (stopped || state != GameState.RESET_FAILED) return false;
+        evacuateAndPromote(getRoundId());
+        prepareIfNeeded(settingsProvider.get());
+        return true;
+    }
+
     private void onWorldResetDone() {
-        state = GameState.LOBBY;
+        if (stopped || state != GameState.RESETTING) return;
+        playerRoleManager.resetRoundState();
         rolesLocked = false;
         ending = false;
-        autoStartArmed = true;
-
+        transitionTo(GameState.LOBBY);
         msg.broadcast("game.reset.done");
-
-        playerRoleManager.forceAllOnlineToLobbyRole();
-        playerRoleManager.resetRoundState();
-
-        if (lobbyListener != null) {
-            lobbyListener.autoAssignAllLobbyPlayers();
-        }
-
-        if (lobbyMenuService != null) {
-            tasks.later(() -> {
-                World lobbyWorld = Bukkit.getWorld(settings.lobbyWorld);
-                for (Player p : Bukkit.getOnlinePlayers()) {
-                    if (p == null || !p.isOnline()) continue;
-                    if (lobbyWorld != null && p.getWorld() != lobbyWorld) continue;
-                    lobbyMenuService.giveLobbyItem(p);
-                }
-            }, 2L);
-        }
-
-        tasks.later(this::autoStartCheckAndTrigger, 40L);
+        if (lobbyListener != null) lobbyListener.autoAssignAllLobbyPlayers();
+        Bukkit.getOnlinePlayers().forEach(this::restoreLobbyItem);
+        onTeamsChanged();
     }
 
-    /* ==============================================================================================================
-     * 自动开局逻辑
-     * =========================================================================================================== */
-
     public void handleLobbyQuit(int onlineAfterQuit) {
-        if (state == GameState.COUNTDOWN) {
-            int min = Math.max(2, settings.autoStartMinPlayers);
-            if (onlineAfterQuit < min
-                    || (gameWorldManager != null && (gameWorldManager.isResetting() || gameWorldManager.isNextPreparing()))) {
-
-                if (countdownTask != null) {
-                    tasks.cancel(countdownTask);
-                    countdownTask = null;
-                }
-                state = GameState.LOBBY;
-                msg.broadcast("game.countdown.cancelled");
-            }
-        }
+        if (state == GameState.COUNTDOWN && (onlineAfterQuit < settingsProvider.get().autoStartMinPlayers || !canStartNow())) cancelStartOrCountdown();
+        else if (state == GameState.STARTING && !ready(true)) cancelStartOrCountdown();
     }
 
     public void onTeamsChanged() {
+        long expectedRound = getRoundId();
+        if (queuedTeamCheck == expectedRound) return;
+        queuedTeamCheck = expectedRound;
         tasks.run(() -> {
-            if (state == GameState.COUNTDOWN && !canStartNow()) {
-                if (countdownTask != null) {
-                    try { countdownTask.cancel(); } catch (Throwable ignored) {}
-                    countdownTask = null;
-                }
-                state = GameState.LOBBY;
-                msg.broadcast("game.countdown.cancelled");
-            } else if (state == GameState.LOBBY) {
-                autoStartCheckAndTrigger();
+            if (queuedTeamCheck == expectedRound) queuedTeamCheck = -1;
+            if (stopped || getRoundId() != expectedRound) return;
+            if (state == GameState.COUNTDOWN && !canStartNow()) cancelStartOrCountdown();
+            else if (state == GameState.LOBBY && canStartNow()) {
+                msg.broadcast("auto.threshold", settingsProvider.get().autoStartCountdownSec);
+                start();
             }
         });
     }
 
-    public void onOnlineCountChanged(int ignoredCurrentOnline) {
-        tasks.run(this::autoStartCheckAndTrigger);
-    }
-
-    private void autoStartCheckAndTrigger() {
-        if (getState() != GameState.LOBBY) {
-            autoStartArmed = true;
-            return;
-        }
-
-        if (!canStartNow()) {
-            autoStartArmed = true;
-            return;
-        }
-
-        int online = Bukkit.getOnlinePlayers().size();
-        int min = Math.max(2, settings.autoStartMinPlayers);
-
-        if (online >= min) {
-            if (!autoStartArmed) return;
-            autoStartArmed = false;
-
-            msg.broadcast("auto.threshold", settings.autoStartCountdownSec);
-            try {
-                start();
-            } catch (Throwable ignored) {}
-        } else {
-            autoStartArmed = true;
-        }
-    }
-
-    /** 当前是否满足开局条件：世界未在重置/预生成、在线人数达标、且猎人与逃亡者两边都至少有一人存活。 */
-    private boolean canStartNow() {
-        if (gameWorldManager != null) {
-            if (gameWorldManager.isResetting()) return false;
-            if (gameWorldManager.isNextPreparing()) return false;
-        }
-
-        int online = Bukkit.getOnlinePlayers().size();
-        int min = Math.max(2, settings.autoStartMinPlayers);
-        if (online < min) return false;
-
-        int hunterCount = playerRoleManager.countAliveHunters();
-        int runnerCount = playerRoleManager.countAliveRunners();
-
-        return hunterCount > 0 && runnerCount > 0;
-    }
-
-    /** 是否允许中途加入：仅在对局进行中、且开局未超过 30 分钟（1800000ms）时允许。 */
     public boolean isLateJoinAllowed() {
-        if (state != GameState.RUNNING) return false;
-        return (System.currentTimeMillis() - roundStartMillis) < 1800000L;
+        return state == GameState.RUNNING && System.currentTimeMillis() - roundStartMillis < 1_800_000L;
+    }
+
+    public void shutdown() {
+        stopped = true;
+        roundId.incrementAndGet();
+        tasks.cancel(countdownTask);
+        tasks.cancel(disconnectWatchdog);
+        tasks.cancel(postgameDelay);
+        tasks.cancel(batchTask);
+        tasks.cancel(rulesTask);
+        if (playerRoleManager != null) {
+            for (Player p : Bukkit.getOnlinePlayers()) {
+                if (playerRoleManager.isActiveCompetitor(p.getUniqueId())) p.setInvulnerable(false);
+            }
+        }
     }
 }

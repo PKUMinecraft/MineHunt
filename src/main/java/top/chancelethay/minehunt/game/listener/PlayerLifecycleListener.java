@@ -1,7 +1,8 @@
 package top.chancelethay.minehunt.game.listener;
 
 import org.bukkit.Bukkit;
-import org.bukkit.Material;
+import org.bukkit.Location;
+import org.bukkit.GameMode;
 import org.bukkit.entity.Player;
 import org.bukkit.event.*;
 import org.bukkit.event.entity.EntityPickupItemEvent;
@@ -9,7 +10,8 @@ import org.bukkit.event.entity.PlayerDeathEvent;
 import org.bukkit.event.player.*;
 import org.bukkit.inventory.ItemStack;
 import top.chancelethay.minehunt.menu.LobbyMenuService;
-import top.chancelethay.minehunt.utils.Settings;
+import top.chancelethay.minehunt.utils.SettingsProvider;
+import top.chancelethay.minehunt.game.manager.PlayerRoleManager.ResumeStatus;
 import top.chancelethay.minehunt.game.GameState;
 import top.chancelethay.minehunt.game.PlayerRole;
 import top.chancelethay.minehunt.game.manager.GameManager;
@@ -31,7 +33,7 @@ public final class PlayerLifecycleListener implements Listener {
     private final MessageService msg;
     private final LobbyListener lobbyListener;
     private final TrackingListener trackingListener;
-    private final Settings settings;
+    private final SettingsProvider settingsProvider;
     private final PlayerRoleManager playerRoleManager;
     private final Tasks tasks;
     private final LobbyMenuService lobbyMenuService;
@@ -42,7 +44,7 @@ public final class PlayerLifecycleListener implements Listener {
                                    MessageService msg,
                                    LobbyListener lobbyListener,
                                    TrackingListener trackingListener,
-                                   Settings settings,
+                                   SettingsProvider settingsProvider,
                                    PlayerRoleManager playerRoleManager,
                                    Tasks tasks,
                                    LobbyMenuService lobbyMenuService,
@@ -51,7 +53,7 @@ public final class PlayerLifecycleListener implements Listener {
         this.msg = msg;
         this.lobbyListener = lobbyListener;
         this.trackingListener = trackingListener;
-        this.settings = settings;
+        this.settingsProvider = settingsProvider;
         this.playerRoleManager = playerRoleManager;
         this.tasks = tasks;
         this.lobbyMenuService = lobbyMenuService;
@@ -68,70 +70,45 @@ public final class PlayerLifecycleListener implements Listener {
         final Player p = e.getPlayer();
         final UUID id = p.getUniqueId();
 
+        ResumeStatus status = playerRoleManager.tryResumePlayerStatus(id);
+        if (status == ResumeStatus.EXPIRED && gameManager.getState() == GameState.RUNNING) {
+            playerRoleManager.eliminateAndCheckEnd(id, playerRoleManager.getRole(id), null, p.getName());
+        }
+        long expectedRound = gameManager.getRoundId();
         tasks.run(() -> {
-            if (!p.isOnline()) return;
-            GameState st = gameManager.getState();
-            PlayerRole cur = playerRoleManager.getRole(id);
-
-            switch (st) {
+            if (!p.isOnline() || Bukkit.getPlayer(id) != p) return;
+            GameState state = gameManager.getState();
+            PlayerRole role = playerRoleManager.getRole(id);
+            switch (state) {
                 case RUNNING -> {
-                    if (cur == PlayerRole.RUNNER || cur == PlayerRole.HUNTER) {
-                        boolean success = playerRoleManager.tryResumePlayer(id);
-
-                        if (success) {
-                            long remaining = playerRoleManager.getRemainingGrace(id);
-                            playerRoleManager.setRole(p, cur, false, true, true);
-                            msg.send(p, "game.rejoin.grace", remaining / 1000);
-                        } else {
-                            playerRoleManager.setRole(p, PlayerRole.SPECTATOR);
-                            msg.send(p, "spec.rejoin.spectator");
+                    if (playerRoleManager.isActiveCompetitor(id)) {
+                        if (status == ResumeStatus.RESUMED && expectedRound == gameManager.getRoundId()) {
+                            playerRoleManager.setRole(p, role, false, true, true);
+                            msg.send(p, "game.rejoin.grace", playerRoleManager.getRemainingGrace(id) / 1000);
                         }
-                        return;
-                    }
-
-                    if (cur == PlayerRole.SPECTATOR) {
+                    } else if (role == PlayerRole.SPECTATOR || playerRoleManager.hasParticipatedThisRound(id)) {
                         playerRoleManager.setRole(p, PlayerRole.SPECTATOR);
                         msg.send(p, "spec.rejoin.spectator");
-                        return;
-                    }
-
-                    playerRoleManager.setRole(p, PlayerRole.LOBBY);
+                    } else playerRoleManager.setRole(p, PlayerRole.LOBBY);
                 }
-                case ENDED -> {
-                    if (playerRoleManager.isParticipant(id) || cur == PlayerRole.SPECTATOR) {
-                        playerRoleManager.setRole(p, PlayerRole.SPECTATOR);
-                    } else {
-                        playerRoleManager.setRole(p, PlayerRole.LOBBY);
-                    }
-                }
+                case ENDED -> playerRoleManager.setRole(p, playerRoleManager.isParticipant(id)
+                        || role == PlayerRole.SPECTATOR ? PlayerRole.SPECTATOR : PlayerRole.LOBBY);
                 case LOBBY, COUNTDOWN -> {
-                    if (cur == PlayerRole.SPECTATOR) {
-                        playerRoleManager.setRole(p, PlayerRole.SPECTATOR);
-                        msg.send(p, "spec.rejoin.spectator");
-                    } else if (cur == PlayerRole.HUNTER || cur == PlayerRole.RUNNER) {
-                        playerRoleManager.setRole(p, cur);
-                        msg.send(p, "autoassign.assigned", cur.name());
-                    } else {
-                        playerRoleManager.setRole(p, PlayerRole.LOBBY);
-                        if (settings.autoAssignOnJoin && lobbyListener != null) {
-                            lobbyListener.assignOnJoin(id);
-                            PlayerRole current = playerRoleManager.getRole(id);
-                            msg.send(p, "autoassign.assigned", current.name());
-                            gameManager.onTeamsChanged();
-                            gameManager.onOnlineCountChanged(Bukkit.getOnlinePlayers().size());
+                    playerRoleManager.setRole(p, role);
+                    if (role == PlayerRole.LOBBY) {
+                        lobbyListener.assignOnJoin(id);
+                        if (playerRoleManager.isActiveCompetitor(id)) {
+                            msg.send(p, "autoassign.assigned", playerRoleManager.getRole(id).name());
                         }
                     }
                 }
-                default -> playerRoleManager.setRole(p, PlayerRole.LOBBY);
-            }
-
-            if (lobbyMenuService != null) {
-                if (isLobbyWorld(p.getWorld())) {
-                    lobbyMenuService.giveLobbyItem(p);
-                } else {
-                    lobbyMenuService.removeLobbyItem(p);
+                case STARTING -> {
+                    if (role == PlayerRole.LOBBY) playerRoleManager.setRole(p, role);
                 }
+                case RESETTING, RESET_FAILED -> playerRoleManager.setRole(p, PlayerRole.LOBBY);
             }
+            if (isLobbyWorld(p.getWorld())) lobbyMenuService.giveLobbyItem(p);
+            else lobbyMenuService.removeLobbyItem(p);
         });
     }
 
@@ -140,6 +117,7 @@ public final class PlayerLifecycleListener implements Listener {
         Player p = e.getPlayer();
         if (lobbyMenuService == null) return;
         if (isLobbyWorld(p.getWorld())) {
+            p.setInvulnerable(false);
             lobbyMenuService.giveLobbyItem(p);
         } else {
             lobbyMenuService.removeLobbyItem(p);
@@ -147,7 +125,7 @@ public final class PlayerLifecycleListener implements Listener {
     }
 
     private boolean isLobbyWorld(org.bukkit.World world) {
-        return world != null && world.getName().equalsIgnoreCase(settings.lobbyWorld);
+        return world != null && world.getName().equalsIgnoreCase(settingsProvider.get().lobbyWorld);
     }
 
     /**
@@ -161,87 +139,96 @@ public final class PlayerLifecycleListener implements Listener {
         final String quitName = p.getName();
         final GameState st = gameManager.getState();
 
-        playerRoleManager.rememberGameLocationIfRelevant(p);
-        PlayerRole roleBeforeQuit = playerRoleManager.getRole(id);
-
-        if (st == GameState.RUNNING && (roleBeforeQuit == PlayerRole.RUNNER || roleBeforeQuit == PlayerRole.HUNTER)) {
-            long remainingMillis = playerRoleManager.suspendPlayer(id, quitName);
-            long seconds = remainingMillis / 1000;
-
-            if (roleBeforeQuit == PlayerRole.RUNNER) {
-                msg.broadcast("spec.quit.runner", quitName, seconds);
-            } else {
-                msg.broadcast("spec.quit.hunter", quitName, seconds);
-            }
-        } else if (st == GameState.LOBBY || st == GameState.COUNTDOWN) {
+        p.setInvulnerable(false);
+        trackingListener.onPlayerQuit(id);
+        PlayerRole role = playerRoleManager.getRole(id);
+        if (st == GameState.RUNNING && playerRoleManager.isActiveCompetitor(id)) {
+            playerRoleManager.rememberGameLocationIfRelevant(p);
+            long remaining = playerRoleManager.suspendPlayer(id, quitName);
+            msg.broadcast(role == PlayerRole.RUNNER ? "spec.quit.runner" : "spec.quit.hunter", quitName, remaining / 1000);
+        } else {
             playerRoleManager.clearPlayer(id);
         }
-
+        long expectedRound = gameManager.getRoundId();
         tasks.run(() -> {
-            if (st == GameState.LOBBY || st == GameState.COUNTDOWN) {
-                int onlineAfterQuit = Bukkit.getOnlinePlayers().size();
-                gameManager.handleLobbyQuit(onlineAfterQuit);
-                gameManager.onOnlineCountChanged(onlineAfterQuit);
+            if (expectedRound != gameManager.getRoundId()) return;
+            if (Bukkit.getPlayer(id) == null) playerRoleManager.handleQuit(p, role);
+            if (st == GameState.LOBBY || st == GameState.COUNTDOWN || st == GameState.STARTING) {
+                gameManager.handleLobbyQuit(Bukkit.getOnlinePlayers().size());
+                if (expectedRound == gameManager.getRoundId()) gameManager.onTeamsChanged();
             }
-            playerRoleManager.handleQuit(p, roleBeforeQuit);
         });
     }
 
-    /**
-     * 玩家死亡：记录击杀统计；逃亡者死亡触发淘汰与胜负判定；随后稍延迟自动重生
-     * （重生后的身份切换由 {@link #onRespawn} 处理）。
-     */
-    @EventHandler(priority = EventPriority.MONITOR)
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onDeath(PlayerDeathEvent e) {
-        final Player p = e.getEntity();
-        if (p == null) return;
-        final UUID id = p.getUniqueId();
-        final GameState state = gameManager.getState();
-        final PlayerRole roleNow = playerRoleManager.getRole(id);
-
-        playerRoleManager.rememberGameLocationIfRelevant(p);
-
-        if (state == GameState.RUNNING) {
+        Player p = e.getEntity();
+        UUID id = p.getUniqueId();
+        boolean inGame = playerRoleManager.isGameWorld(p.getWorld());
+        if (!inGame && !isLobbyWorld(p.getWorld())) return;
+        if (inGame && gameManager.getState() == GameState.RUNNING && playerRoleManager.isActiveCompetitor(id)) {
+            PlayerRole role = playerRoleManager.getRole(id);
+            playerRoleManager.rememberGameLocationIfRelevant(p);
             Player killer = p.getKiller();
-            if (killer != null && statsService != null) {
-                PlayerRole killerRole = playerRoleManager.getRole(killer.getUniqueId());
-                statsService.recordKill(killer.getUniqueId(), killerRole, roleNow);
+            if (killer != null && killer != p && playerRoleManager.isActiveCompetitor(killer.getUniqueId())) {
+                statsService.recordKill(killer.getUniqueId(), playerRoleManager.getRole(killer.getUniqueId()), role);
             }
+            if (role == PlayerRole.RUNNER) playerRoleManager.eliminateAndCheckEnd(id, role, p, p.getName());
         }
-
-        if (state == GameState.RUNNING && roleNow == PlayerRole.RUNNER) {
-            playerRoleManager.eliminateAndCheckEnd(id, roleNow, p, p.getName());
-        }
-
         tasks.later(() -> {
-            try { p.spigot().respawn(); } catch (Throwable ignored) {}
+            if (p.isOnline() && p.isDead() && (isLobbyWorld(p.getWorld()) || playerRoleManager.isGameWorld(p.getWorld()))) {
+                p.spigot().respawn();
+            }
         }, 3L);
     }
 
-    /** 重生路由：进行中的猎人原地复活（保留进度），逃亡者转旁观；非进行阶段回到旁观/大厅。 */
     @EventHandler(priority = EventPriority.HIGHEST)
     public void onRespawn(PlayerRespawnEvent e) {
-        final Player p = e.getPlayer();
-        final UUID id = p.getUniqueId();
-
+        Player p = e.getPlayer();
+        UUID id = p.getUniqueId();
+        boolean inGame = playerRoleManager.isGameWorld(p.getWorld());
+        if (!inGame && !isLobbyWorld(p.getWorld())) return;
+        var s = settingsProvider.get();
+        GameState state = gameManager.getState();
+        PlayerRole role = playerRoleManager.getRole(id);
+        var main = Bukkit.getWorld(s.gameWorld);
+        if (e.getRespawnReason() == PlayerRespawnEvent.RespawnReason.END_PORTAL && inGame
+                && (state == GameState.RUNNING || state == GameState.ENDED)) {
+            if (main != null) e.setRespawnLocation(main.getSpawnLocation());
+            else if (Bukkit.getWorld(s.lobbyWorld) != null) e.setRespawnLocation(s.getLobbySpawn(Bukkit.getWorld(s.lobbyWorld)));
+            return;
+        }
+        boolean hunter = state == GameState.RUNNING && role == PlayerRole.HUNTER;
+        boolean spectator = (state == GameState.RUNNING && role == PlayerRole.SPECTATOR)
+                || (state == GameState.ENDED && (role == PlayerRole.SPECTATOR || playerRoleManager.isParticipant(id)));
+        Location destination;
+        if (hunter) {
+            // 事件已计算并消耗有效重生锚的充能，优先保留事件提供的本局落点。
+            destination = playerRoleManager.isGameWorld(e.getRespawnLocation().getWorld())
+                    ? e.getRespawnLocation() : playerRoleManager.calcRespawnLocation(p);
+        } else if (spectator && main != null) {
+            destination = main.getSpawnLocation();
+        } else {
+            destination = s.getLobbySpawn(Bukkit.getWorld(s.lobbyWorld));
+        }
+        if (destination != null) e.setRespawnLocation(destination);
+        long expectedRound = gameManager.getRoundId();
         tasks.run(() -> {
-            GameState gs = gameManager.getState();
-            PlayerRole before = playerRoleManager.getRole(id);
-            if (gs == GameState.RUNNING) {
-                if (before == PlayerRole.HUNTER) {
-                    playerRoleManager.setRole(p, PlayerRole.HUNTER, true, true, false);
-                    msg.send(p, "respawn.hunter.ok");
-                } else if (before == PlayerRole.RUNNER) {
-                    playerRoleManager.setRole(p, PlayerRole.SPECTATOR);
-                    msg.send(p, "respawn.runner.spectator");
-                } else {
-                    playerRoleManager.setRole(p, PlayerRole.SPECTATOR);
-                }
-
-            } else if (gs == GameState.ENDED) {
+            if (!p.isOnline() || expectedRound != gameManager.getRoundId()) return;
+            if (gameManager.getState() == GameState.ENDED && playerRoleManager.isParticipant(id)) {
                 playerRoleManager.setRole(p, PlayerRole.SPECTATOR);
-            } else {
-                playerRoleManager.setRole(p, PlayerRole.LOBBY);
+                return;
+            }
+            if (gameManager.getState() != state || playerRoleManager.getRole(id) != role) return;
+            if (hunter) {
+                playerRoleManager.setRole(p, role, true, true, false);
+                msg.send(p, "respawn.hunter.ok");
+            } else if (spectator) {
+                playerRoleManager.setRole(p, PlayerRole.SPECTATOR);
+                if (playerRoleManager.hasParticipatedThisRound(id)) msg.send(p, "respawn.runner.spectator");
+            } else if (isLobbyWorld(p.getWorld())) {
+                p.setGameMode(GameMode.ADVENTURE);
+                lobbyMenuService.giveLobbyItem(p);
             }
         });
     }
@@ -267,19 +254,21 @@ public final class PlayerLifecycleListener implements Listener {
         PlayerRole role = playerRoleManager.getRole(player.getUniqueId());
         ItemStack item = e.getItem().getItemStack();
 
-        if (trackingListener.isTaggedHunterCompass(item) && role != PlayerRole.HUNTER) {
+        if (trackingListener.isTaggedHunterCompass(item) && (role != PlayerRole.HUNTER
+                || !trackingListener.isValidHunterCompassFor(item, player.getUniqueId(), gameManager.getRoundId()))) {
             e.setCancelled(true);
         }
     }
 
-    @EventHandler(priority = EventPriority.NORMAL)
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void onHunterDeathNoCompassDrop(PlayerDeathEvent e) {
-        if (gameManager.getState() != GameState.RUNNING) return;
         Player p = e.getEntity();
-        if (playerRoleManager.getRole(p.getUniqueId()) != PlayerRole.HUNTER) return;
-
-        e.getDrops().removeIf(item -> item != null
-                && item.getType() == Material.COMPASS
-                && trackingListener.isTaggedHunterCompass(item));
+        if (gameManager.getState() != GameState.RUNNING || !playerRoleManager.isGameWorld(p.getWorld())
+                || playerRoleManager.getRole(p.getUniqueId()) != PlayerRole.HUNTER) return;
+        e.getDrops().removeIf(item -> {
+            if (!trackingListener.isTaggedHunterCompass(item)) return false;
+            if (!e.getKeepInventory()) e.getItemsToKeep().add(item);
+            return true;
+        });
     }
 }

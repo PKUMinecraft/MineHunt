@@ -3,14 +3,15 @@ package top.chancelethay.minehunt.game.listener;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.NamedTextColor;
 import org.bukkit.Bukkit;
-import org.bukkit.ChatColor;
+import io.papermc.paper.scoreboard.numbers.NumberFormat;
+import net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.Listener;
 import org.bukkit.scoreboard.*;
 import io.papermc.paper.event.player.AsyncChatEvent;
-import top.chancelethay.minehunt.game.manager.SpawnScatterManager;
-import top.chancelethay.minehunt.utils.Settings;
+import top.chancelethay.minehunt.utils.MessageService;
+import top.chancelethay.minehunt.utils.SettingsProvider;
 import top.chancelethay.minehunt.game.GameState;
 import top.chancelethay.minehunt.game.PlayerRole;
 import top.chancelethay.minehunt.game.manager.GameManager;
@@ -18,6 +19,7 @@ import top.chancelethay.minehunt.game.manager.PlayerRoleManager;
 import top.chancelethay.minehunt.utils.Tasks;
 
 import java.util.*;
+import java.util.logging.Level;
 
 /**
  * 记分板监听器
@@ -36,7 +38,7 @@ public final class BoardListener implements Listener {
     private final GameManager gameManager;
     private PlayerRoleManager playerRoleManager;
     private final Tasks tasks;
-    private final Settings settings;
+    private final SettingsProvider settingsProvider;
 
     private Scoreboard board;
     private Objective sidebarObj;
@@ -46,15 +48,13 @@ public final class BoardListener implements Listener {
     private Team teamSpec;
     private Team teamLobby;
 
-    private final Set<String> lastSidebarLines = new HashSet<>();
-    private volatile boolean sidebarDirty = false;
+    private record Line(String text, int score) {}
+    private final Map<String, Line> lastSidebarLines = new HashMap<>();
+    private final MessageService msg;
+    private final LegacyComponentSerializer legacy = LegacyComponentSerializer.legacySection();
+    private volatile boolean sidebarDirty;
+    private GameState renderedState;
     private org.bukkit.scheduler.BukkitTask sidebarTickTask;
-
-    // 缓存常量
-    private static final ChatColor[] COLORS = ChatColor.values();
-    private static final String TITLE_STR = ChatColor.GREEN + "MineHunt";
-    private static final String HEADER_HUNTER = ChatColor.RED + "猎人:";
-    private static final String HEADER_RUNNER = ChatColor.GREEN + "速通:";
 
     private final List<String> cachedHunters = new ArrayList<>();
     private final List<String> cachedRunners = new ArrayList<>();
@@ -63,12 +63,13 @@ public final class BoardListener implements Listener {
             GameManager gameManager,
             PlayerRoleManager playerRoleManager,
             Tasks tasks,
-            Settings settings
+            SettingsProvider settingsProvider, MessageService msg
     ) {
         this.gameManager = gameManager;
         this.playerRoleManager = playerRoleManager;
         this.tasks = tasks;
-        this.settings = settings;
+        this.settingsProvider = settingsProvider;
+        this.msg = msg;
     }
 
     public void setPlayerRoleManager(PlayerRoleManager svc) {
@@ -88,8 +89,9 @@ public final class BoardListener implements Listener {
         sidebarObj = board.registerNewObjective(
                 "minehunt",
                 Criteria.DUMMY,
-                TITLE_STR
+                legacy.deserialize(msg.tr("board.title"))
         );
+        sidebarObj.numberFormat(NumberFormat.blank());
         sidebarObj.setDisplaySlot(DisplaySlot.SIDEBAR);
 
         teamHunter = ensureTeam(board, TEAM_HUNTER, NamedTextColor.RED);
@@ -97,10 +99,13 @@ public final class BoardListener implements Listener {
         teamSpec   = ensureTeam(board, TEAM_SPEC,   NamedTextColor.GRAY);
         teamLobby  = ensureTeam(board, TEAM_LOBBY,  NamedTextColor.YELLOW);
 
+        for (Player p : Bukkit.getOnlinePlayers()) {
+            movePlayerBetweenTeams(p, null, playerRoleManager.getRole(p.getUniqueId()), false);
+        }
         rebuildSidebarLines();
 
         sidebarTickTask = tasks.repeat(() -> {
-            if (sidebarDirty) {
+            if (sidebarDirty || renderedState == GameState.RUNNING || renderedState == GameState.COUNTDOWN) {
                 sidebarDirty = false;
                 rebuildSidebarLines();
             }
@@ -108,13 +113,45 @@ public final class BoardListener implements Listener {
     }
 
     public void disable() {
-        if (sidebarTickTask != null) {
-            try { tasks.cancel(sidebarTickTask); } catch (Throwable ignored) {}
-            sidebarTickTask = null;
+        if (sidebarTickTask != null) tasks.cancel(sidebarTickTask);
+        sidebarTickTask = null;
+        if (sidebarObj != null) clean("sidebar", () -> {
+            if (sidebarObj.getScoreboard() != null) sidebarObj.unregister();
+        });
+        sidebarObj = null;
+        for (Team team : new Team[]{teamHunter, teamRunner, teamSpec, teamLobby}) {
+            if (team != null) clean("team", () -> {
+                if (team.getScoreboard() != null) team.unregister();
+            });
         }
-        if (sidebarObj != null) {
-            try { sidebarObj.unregister(); } catch (Throwable ignored) {}
+        teamHunter = teamRunner = teamSpec = teamLobby = null;
+        if (board != null) {
+            for (Player p : Bukkit.getOnlinePlayers()) clean(p.getName(), () -> clearPlayerDisplayOverrides(p));
         }
+        board = null;
+        cachedHunters.clear();
+        cachedRunners.clear();
+        lastSidebarLines.clear();
+        renderedState = null;
+        sidebarDirty = false;
+    }
+
+    private void clean(String name, Runnable cleanup) {
+        try {
+            cleanup.run();
+        } catch (RuntimeException ex) {
+            tasks.getPlugin().getLogger().log(Level.WARNING, "Failed to clear scoreboard for " + name, ex);
+        }
+    }
+
+    public void refreshSettings(boolean previouslyExternalTab) {
+        if (sidebarObj == null) return;
+        sidebarObj.displayName(legacy.deserialize(msg.tr("board.title")));
+        if (!previouslyExternalTab && settingsProvider.get().useExternalTab) {
+            Bukkit.getOnlinePlayers().forEach(this::resetDisplay);
+        }
+        renderedState = null;
+        rebuildSidebarLines();
     }
 
     public void markDirty() {
@@ -124,7 +161,7 @@ public final class BoardListener implements Listener {
     /** 自定义聊天渲染：在玩家名前加上其阵营颜色。当配置启用外部聊天插件（{@code useExternalChat}）时跳过。 */
     @EventHandler
     public void onAsyncChat(AsyncChatEvent e) {
-        if (settings.useExternalChat) return;
+        if (settingsProvider.get().useExternalChat) return;
 
         final Player sender = e.getPlayer();
         NamedTextColor color = NamedTextColor.WHITE;
@@ -144,58 +181,48 @@ public final class BoardListener implements Listener {
         if (p == null) return;
         String name = p.getName();
 
-        if (oldRole != null && oldRole != newRole) {
-            Team oldT = getTeamForRole(oldRole);
-            if (oldT != null) try { oldT.removeEntry(name); } catch (Throwable ignored) {}
-        }
-
-        Team newT = getTeamForRole(newRole);
-        if (newT != null) {
-            try {
-                if (!newT.getEntries().contains(name)) {
-                    newT.addEntry(name);
-                    if (updateSidebar) {
-                        markDirty();
-                    }
-                }
-            } catch (Throwable ignored) {}
-        }
+        Team team = getTeamForRole(newRole);
+        if (team == null) return;
+        // Bukkit 会在加入新队伍时移除同一记分板中的旧队伍成员关系。
+        if (!team.hasEntry(name)) team.addEntry(name);
+        if (updateSidebar) markDirty();
     }
 
     public void removeFromTeam(String playerName, PlayerRole role) {
         if (board == null || playerName == null || role == null) return;
-        Team t = getTeamForRole(role);
-        if (t != null) try { t.removeEntry(playerName); } catch (Throwable ignored) {}
+        Team team = getTeamForRole(role);
+        if (team != null) team.removeEntry(playerName);
     }
 
     public void clearPlayerDisplayOverrides(Player p) {
-        if (settings.useExternalTab) return;
+        if (settingsProvider.get().useExternalTab) return;
         if (p == null) return;
-        Component base = Component.text(p.getName(), NamedTextColor.WHITE);
-        try { p.playerListName(base); } catch (Throwable ignored) {}
-        try { p.displayName(base); } catch (Throwable ignored) {}
+        resetDisplay(p);
+    }
+
+    private void resetDisplay(Player p) {
+        p.playerListName(null);
+        p.displayName(null);
     }
 
     public void applySinglePlayerColor(Player p) {
-        if (settings.useExternalTab) return;
+        if (settingsProvider.get().useExternalTab) return;
         if (p == null || playerRoleManager == null) return;
         NamedTextColor c = resolvePlayerColor(p.getUniqueId());
         Component colored = Component.text(p.getName()).color(c);
-        try { p.playerListName(colored); } catch (Throwable ignored) {}
-        try { p.displayName(colored); }   catch (Throwable ignored) {}
+        p.playerListName(colored);
+        p.displayName(colored);
     }
 
     private Team ensureTeam(Scoreboard b, String name, NamedTextColor color) {
         Team t = b.getTeam(name);
         if (t == null) t = b.registerNewTeam(name);
-        try {
-            t.color(color);
-            t.prefix(Component.text("").color(color));
-            t.suffix(Component.empty());
-            t.setOption(Team.Option.NAME_TAG_VISIBILITY, Team.OptionStatus.ALWAYS);
-            t.setOption(Team.Option.COLLISION_RULE, Team.OptionStatus.NEVER);
-            t.setCanSeeFriendlyInvisibles(true);
-        } catch (Throwable ignored) {}
+        t.color(color);
+        t.prefix(Component.empty());
+        t.suffix(Component.empty());
+        t.setOption(Team.Option.NAME_TAG_VISIBILITY, Team.OptionStatus.ALWAYS);
+        t.setOption(Team.Option.COLLISION_RULE, Team.OptionStatus.NEVER);
+        t.setCanSeeFriendlyInvisibles(true);
         return t;
     }
 
@@ -234,83 +261,54 @@ public final class BoardListener implements Listener {
         Collections.sort(cachedRunners);
 
         GameState st = gameManager.getState();
-        String stateLine = formatStateLineForSidebar(st);
-        String timeLine  = formatTimeLineForSidebar(st);
-
-        List<String> rawLines = new ArrayList<>(20);
-        rawLines.add(TITLE_STR);
-        rawLines.add(stateLine);
-        rawLines.add(timeLine);
-        rawLines.add("");
-
-        appendRoleBlock(rawLines, HEADER_HUNTER, cachedHunters, ChatColor.RED);
-
-        rawLines.add("");
-
-        appendRoleBlock(rawLines, HEADER_RUNNER, cachedRunners, ChatColor.GREEN);
-
-        rawLines.add("");
-        rawLines.add(ChatColor.GRAY + "观战: " + specCount + "人");
-
-        Map<String, Integer> newLinesMap = new HashMap<>();
-        int score = rawLines.size();
-        for (String raw : rawLines) {
-            String unique = makeUnique(raw, score);
-            newLinesMap.put(unique, score--);
+        if (st != renderedState) {
+            Bukkit.getOnlinePlayers().forEach(this::applySinglePlayerColor);
+            renderedState = st;
         }
-
-        for (String oldLine : new HashSet<>(lastSidebarLines)) {
-            if (!newLinesMap.containsKey(oldLine)) {
-                board.resetScores(oldLine);
-                lastSidebarLines.remove(oldLine);
+        String suffix = st.name().toLowerCase(Locale.ROOT);
+        List<String> lines = new ArrayList<>(15);
+        lines.add(msg.tr("board.state." + suffix));
+        lines.add(switch (st) {
+            case COUNTDOWN -> msg.tr("board.time.countdown", gameManager.getCountdownLeft());
+            case RUNNING -> {
+                long secs = Math.max(0, System.currentTimeMillis() - gameManager.getRoundStartMillis()) / 1000;
+                yield msg.tr("board.time.running", String.format(Locale.ROOT, "%02d:%02d", secs / 60, secs % 60));
             }
-        }
+            default -> msg.tr("board.time." + suffix);
+        });
+        lines.add("");
+        appendRoleBlock(lines, "board.header.hunter", cachedHunters, "§c");
+        lines.add("");
+        appendRoleBlock(lines, "board.header.runner", cachedRunners, "§a");
+        lines.add("");
+        lines.add(msg.tr("board.spectator_count", specCount));
 
-        for (Map.Entry<String, Integer> entry : newLinesMap.entrySet()) {
-            String line = entry.getKey();
-            int s = entry.getValue();
-            if (!lastSidebarLines.contains(line)) {
-                sidebarObj.getScore(line).setScore(s);
-                lastSidebarLines.add(line);
-            } else {
-                sidebarObj.getScore(line).setScore(s);
-            }
+        int previousSize = lastSidebarLines.size();
+        for (int i = 0; i < lines.size(); i++) {
+            String entry = "mh_line_" + i;
+            Line next = new Line(lines.get(i), 15 - i);
+            Line old = lastSidebarLines.get(entry);
+            if (next.equals(old)) continue;
+            Score score = sidebarObj.getScore(entry);
+            if (old == null || !old.text().equals(next.text())) score.customName(legacy.deserialize(next.text()));
+            if (old == null || old.score() != next.score()) score.setScore(next.score());
+            lastSidebarLines.put(entry, next);
         }
-    }
-
-    private void appendRoleBlock(List<String> dest, String header, List<String> names, ChatColor color) {
-        dest.add(header);
-        if (names.isEmpty()) {
-            dest.add(ChatColor.DARK_GRAY + " (无)");
-            return;
-        }
-        if (names.size() <= LIST_LIMIT) {
-            for (String n : names) dest.add(" " + color + "- " + n);
-        } else {
-            int show = LIST_LIMIT - 1;
-            for (int i = 0; i < show; i++) dest.add(" " + color + "- " + names.get(i));
-            dest.add(" " + color + "- " + names.get(show) + " 等...");
+        for (int i = lines.size(); i < previousSize; i++) {
+            String entry = "mh_line_" + i;
+            sidebarObj.getScore(entry).resetScore();
+            lastSidebarLines.remove(entry);
         }
     }
 
-    private String formatStateLineForSidebar(GameState st) {
-        return switch (st) {
-            case LOBBY     -> ChatColor.YELLOW + "状态: 大厅";
-            case COUNTDOWN -> ChatColor.GOLD + "状态: 倒计时";
-            case RUNNING   -> ChatColor.RED + "状态: 进行中";
-            case ENDED     -> ChatColor.LIGHT_PURPLE + "状态: 结算";
-            case RESETTING -> ChatColor.AQUA + "状态: 重置中";
-            default        -> ChatColor.GRAY + "状态: ???";
-        };
-    }
-
-    private String formatTimeLineForSidebar(GameState st) {
-        if (st == GameState.RUNNING) return ChatColor.WHITE + "游戏进行中";
-        else if (st == GameState.COUNTDOWN) return ChatColor.WHITE + "准备开始...";
-        else if (st == GameState.LOBBY) return ChatColor.WHITE + "等待玩家...";
-        else if (st == GameState.ENDED) return ChatColor.WHITE + "赛后参观中";
-        else if (st == GameState.RESETTING) return ChatColor.WHITE + "地图重置中...";
-        return "";
+    private void appendRoleBlock(List<String> dest, String header, List<String> names, String color) {
+        dest.add(msg.tr(header));
+        if (names.isEmpty()) dest.add(msg.tr("board.empty"));
+        for (int i = 0; i < Math.min(LIST_LIMIT, names.size()); i++) {
+            String more = i == LIST_LIMIT - 1 && names.size() > LIST_LIMIT
+                    ? msg.tr("board.more_suffix", names.size() - LIST_LIMIT) : "";
+            dest.add(" " + color + "- " + names.get(i) + more);
+        }
     }
 
     /** 解析玩家名应显示的颜色：游戏中按阵营着色（猎人红/速通绿/观战灰/大厅黄），结算阶段参赛者白、未参赛灰。 */
@@ -318,9 +316,9 @@ public final class BoardListener implements Listener {
         if (playerRoleManager == null) return NamedTextColor.WHITE;
         GameState st = gameManager.getState();
         PlayerRole role = playerRoleManager.getRole(id);
-        boolean participated = playerRoleManager.isParticipant(id);
+        boolean participated = playerRoleManager.hasParticipatedThisRound(id);
 
-        if (st == GameState.RUNNING || st == GameState.COUNTDOWN || st == GameState.LOBBY) {
+        if (st == GameState.RUNNING || st == GameState.COUNTDOWN || st == GameState.STARTING || st == GameState.LOBBY) {
             if (role == PlayerRole.HUNTER)    return NamedTextColor.RED;
             if (role == PlayerRole.RUNNER)    return NamedTextColor.GREEN;
             if (role == PlayerRole.SPECTATOR) return NamedTextColor.GRAY;
@@ -332,11 +330,4 @@ public final class BoardListener implements Listener {
         return NamedTextColor.WHITE;
     }
 
-    /**
-     * 为侧边栏行追加一个不可见的颜色码后缀作为“去重盐”。
-     * 记分板要求每个条目文本唯一，借此让内容相同的多行（如多个空行）也能并存。
-     */
-    private String makeUnique(String base, int salt) {
-        return base + COLORS[salt % COLORS.length];
-    }
 }

@@ -6,7 +6,19 @@ autoassign:
 
 cmd:
   status: "&7State:&b {0} &7| Online:&b {1} &7| Participants:&b {2} &7| TeamLock:&b {3} &7| Resetting:&b {4}"
+  status.extra: "&7Preparing next round &b{0} &7| Ready &b{1} &7| Progress &b{2}%"
+  reload:
+    ok: "&aConfiguration and language files reloaded."
+    fail: "&cReload failed. Previous settings retained. Reason: {0}"
+    world_change_ignored: "&eWorld names unchanged. Reload again in the lobby."
+  reset:
+    retrying: "&eRetrying the world reset. Please wait."
+    not_needed: "&7No world reset needs to be retried."
   join:
+    failed: "&cCould not teleport safely. Team unchanged."
+    starting_blocked: "&cThe round is starting. You cannot join or switch teams right now."
+    already_eliminated: "&cYou have been eliminated. You can only spectate this round."
+    forfeit_broadcast: "&f{0} &eforfeited the round and is now spectating."
     usage: "&eUsage: /minehunt join <runner|hunter|spectator>"
     spectator:
       running: "&aYou are now a spectator of this round."
@@ -16,18 +28,21 @@ cmd:
     ok: "&aYou joined team: &b{0}"
   lockroles:
     usage: "&eUsage: /minehunt lockroles <on|off>"
-    on: "&aRoles are now locked."
-    off: "&aRoles are now unlocked."
+    "on": "&aRoles are now locked."
+    "off": "&aRoles are now unlocked."
   setlobby:
     usage: "&eUsage: /minehunt setlobby"
     no_world: "&cWorld not found: &f{0}"
     must_in_lobby: "&cPlease stand in lobby world &f{0} &cbefore setting lobby spawn."
     ok: "&aLobby spawn saved: &b{0} &7(&f{1}&7, &f{2}&7, &f{3}&7)"
   goto:
+    blocked_next: "&cYou cannot enter the world reserved for the next round."
+    failed: "&cCould not teleport to world &f{0}&c."
     usage: "&eUsage: /minehunt goto <lobby|game|nether|end|world>"
     no_world: "&cWorld not found: &f{0}"
     ok: "&aTeleported to world: &b{0}"
   help:
+    help: "&e{0} &7- Show command help"
     header: "&aMineHunt Commands:"
     start: "&e{0} &7- Start the game"
     forcestart: "&e{0} &7- Force start immediately"
@@ -37,12 +52,16 @@ cmd:
     lock: "&e{0} &7- Lock or unlock roles"
     lobby: "&e{0} &7- Set current location as lobby spawn"
     goto: "&e{0} &7- Teleport to a specific world"
+    reload: "&e{0} &7- Reload configuration and language files"
+    reset: "&e{0} &7- Retry a failed world reset"
     wait: "&e{0} &7- Extend countdown for 90 seconds"
   wait:
     not_countdown: "&cNot currently in countdown."
     ok: "&aCountdown extended!"
 
 compass:
+  unknown_runner: "Unknown runner"
+  inventory_full: "&cYour inventory is full. Make room for the compass."
   no_last: "&7No runners found in your world or recorded last position."
   locked_nearest: "&aLocked onto nearest runner: &b{0} &7({1}&7)"
   cross_world_last: "&7No same-dimension runners. Tracking last known location of &b{0}&7."
@@ -51,6 +70,8 @@ compass:
     close: "&eClose"
     far: "&aFar"
     very_far: "&7Very Far"
+    extreme: "&8Extreme"
+    blocks: "m"
   vertical:
     up: " &7(↑Above)"
     down: " &7(↓Below)"
@@ -66,6 +87,7 @@ game:
   already: "&eA round is already running or starting."
   resetting: "&eWorld is currently resetting. Please wait..."
   start:
+    failed: "&cStart failed: {0}"
     invalid: "&cCannot start yet – check player count and teams!"
   starting: "&aRound starting in &b{0}s!"
   countdown:
@@ -78,6 +100,7 @@ game:
     reset:
       schedule: "&eResetting map and returning to lobby in &b{0}s..."
   reset:
+    failed: "&cWorld reset failed ({0}). An admin can check the log and retry with /minehunt reset."
     done: "&aWorld reset completed! Back to lobby."
   rejoin:
     grace: "&aWelcome back! You have &b{0}s &aremaining on your grace period."
@@ -89,7 +112,7 @@ game:
     invulnerable_expired: "&cInvulnerability has expired!"
 
 guard:
-  no:
+  "no":
     perm: "&cYou don't have permission."
   only:
     player: "&cThis command can only be used by players."
@@ -112,16 +135,18 @@ menu:
   disabled: "&cMenu is not available right now."
   cooldown: "&cPlease wait &f{0}s &cbefore reopening."
   locked:
-    true: "&cLocked"
-    false: "&aUnlocked"
+    enabled: "&cLocked"
+    disabled: "&aUnlocked"
   state:
+    starting: "&6Starting"
+    reset_failed: "&cReset failed"
     waiting: "&aWaiting"
     running: "&cRunning"
     ending: "&7Ending"
     resetting: "&eResetting"
   latejoin:
-    true: "&aAllowed"
-    false: "&cNot Allowed"
+    enabled: "&aAllowed"
+    disabled: "&cNot Allowed"
   mode:
     unknown: "&7Unknown"
     peaceful: "&aPeaceful"
@@ -210,17 +235,53 @@ runner:
 rules:
   announce:
     - "&e&l⚠ Custom Game Rules ⚠"
-    - "&7- &c  Bed/Anchor explosion damage &f-25% &7(Nerfed)"
-    - "&7- &c  Lava contact damage &f-40% &7(Nerfed)"
-    - "&7- &b  World Border &fRadius 5760 blocks"
+    - "&7- &c  Bed and respawn anchor explosion damage &freduced by 70%"
+    - "&7- &c  Lava contact damage &freduced by 30%"
+    - "&7- &b  World border radius &f{0} blocks"
     - "&7- &6  Piglin Bartering &fHigher chance for Ender Pearls &7"
     - "&eGood luck & Have fun!"
 
 spec:
   rejoin:
     spectator: "&eYou are spectating this round."
+  hunter:
+    death: "&cHunter &f{0} &cwas eliminated."
   quit:
-    runner: "&eRunner &f{0} &ehas left (grace timer started)."
-    hunter: "&eHunter &f{0} &ehas left (grace timer started)."
+    runner: "&eRunner &f{0} &edisconnected (&f{1}s &egrace left)."
+    hunter: "&eHunter &f{0} &edisconnected (&f{1}s &egrace left)."
   runner:
     death: "&cRunner &f{0} &cwas eliminated and now spectating."
+
+role:
+  runner: "Runner"
+  hunter: "Hunter"
+  spectator: "Spectator"
+  lobby: "Lobby"
+
+player:
+  unknown_name: "Unknown player"
+
+board:
+  title: "&aMineHunt"
+  header:
+    hunter: "&cHunters"
+    runner: "&aRunners"
+  empty: "&8 (none)"
+  more_suffix: " and {0} more"
+  spectator_count: "&7Spectators &f{0}"
+  state:
+    lobby: "&eState: Lobby"
+    countdown: "&6State: Countdown"
+    starting: "&6State: Starting"
+    running: "&cState: Running"
+    ended: "&dState: Round over"
+    resetting: "&bState: Resetting"
+    reset_failed: "&cState: Reset failed"
+  time:
+    lobby: "&fWaiting for players…"
+    countdown: "&fStarting in {0}s"
+    starting: "&fPreparing spawns…"
+    running: "&fElapsed time {0}"
+    ended: "&fPostgame exploration"
+    resetting: "&fResetting the map…"
+    reset_failed: "&fWaiting for admin retry"

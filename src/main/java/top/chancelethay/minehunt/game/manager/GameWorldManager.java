@@ -3,356 +3,372 @@ package top.chancelethay.minehunt.game.manager;
 import org.bukkit.Bukkit;
 import org.bukkit.World;
 import org.bukkit.WorldCreator;
-import org.bukkit.WorldType;
-import org.bukkit.scheduler.BukkitRunnable;
-import org.jetbrains.annotations.NotNull;
-import org.jspecify.annotations.NonNull;
+import org.bukkit.scheduler.BukkitTask;
 import org.popcraft.chunky.api.ChunkyAPI;
-import org.popcraft.chunky.api.event.task.GenerationCompleteEvent;
-import org.popcraft.chunky.api.event.task.GenerationProgressEvent;
 import top.chancelethay.minehunt.utils.Settings;
+import top.chancelethay.minehunt.utils.SettingsProvider;
 import top.chancelethay.minehunt.utils.Tasks;
 
 import java.io.File;
 import java.io.IOException;
-import java.nio.file.*;
-import java.nio.file.attribute.BasicFileAttributes;
+import java.io.UncheckedIOException;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.ThreadLocalRandom;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
+import java.util.logging.Level;
 import java.util.logging.Logger;
-import org.bukkit.scheduler.BukkitTask;
 
-/**
- * 游戏世界管理器
- * 负责游戏地图的生命周期管理，包括：
- * - 初始化加载
- * - 后台预生成 (_next 世界)
- * - 地图重置与切换 (Promote)
- * 采用异步 I/O 和时间切片技术来最大限度减少对主线程的影响。
- */
+/** Bukkit 操作与流程状态在主线程，目录事务独立在 I/O 线程执行。 */
 public final class GameWorldManager {
+    private static final int PROMOTE_TIMEOUT_TICKS = 20 * 60 * 10;
     private final Tasks tasks;
     private final Logger log;
+    private final SettingsProvider settingsProvider;
+    private final AtomicInteger progress = new AtomicInteger();
+    private final AtomicReference<ActivePregen> activePregen = new AtomicReference<>();
+    private volatile boolean resetting, nextPreparing, nextReady, stopped;
+    private String preparationError;
+    private long generation;
+    private long nextSeed;
+    private BukkitTask promoteTask;
+    private ChunkyBridge chunky;
+    // 非 null 表示磁盘已提交，但尚未验证加载。重试时直接加载这组维度。
+    private List<Path> pendingBackups;
 
-    private final AtomicBoolean resetting = new AtomicBoolean(false);
-    private final AtomicBoolean nextPreparing = new AtomicBoolean(false);
-    private final AtomicBoolean nextReady     = new AtomicBoolean(false);
-    private final AtomicInteger nextProgressPercent = new AtomicInteger(0);
-
-    // 用于防止跨轮次的 Chunky 回调误触发
-    private final AtomicInteger generationId = new AtomicInteger(0);
-    // 跟踪 promoteWhenReady 的轮询任务，防止多次调用时叠加
-    private final AtomicReference<BukkitTask> promoteTask = new AtomicReference<>();
-    // promoteWhenReady 超时（10 分钟）
-    private static final int PROMOTE_TIMEOUT_TICKS = 20 * 60 * 10;
-
-    public GameWorldManager(Tasks tasks) {
+    public GameWorldManager(Tasks tasks, SettingsProvider settingsProvider) {
         this.tasks = tasks;
-        this.log = tasks.getPlugin().getLogger();
+        this.settingsProvider = settingsProvider;
+        log = tasks.getPlugin().getLogger();
     }
 
-    // ---------- 状态查询 ----------
-    /** 是否正处于地图切换（promote）阶段——即正在卸载旧世界、移动 {@code _next} 文件夹。 */
-    public boolean isResetting() { return resetting.get(); }
-    /** 下一局世界是否正在后台预生成中。 */
-    public boolean isNextPreparing() { return nextPreparing.get(); }
-    /** 下一局世界是否已预生成完毕、可随时切换。 */
-    public boolean isNextReady()     { return nextReady.get(); }
-    /** 下一局世界的预生成进度（0–100）。 */
-    public int getNextProgressPercent() { return Math.clamp(nextProgressPercent.get(), 0, 100); }
+    public boolean isResetting() { return resetting; }
+    public boolean isNextPreparing() { return nextPreparing; }
+    public boolean isNextReady() { return nextReady; }
+    public int getNextProgressPercent() { return progress.get(); }
 
-    // ---------- 初始化 ----------
-    /** 插件启用时调用：确保大厅世界与游戏世界（主世界/下界/末地）均已加载，缺失则创建。 */
+    private File dimensionsDir() {
+        return Bukkit.getWorlds().getFirst().getWorldFolder().getParentFile();
+    }
+
+    private static long seed(boolean random) {
+        return random ? ThreadLocalRandom.current().nextLong() : 0L;
+    }
+
     public void ensureWorlds(Settings s) {
-        ensureWorld(s.lobbyWorld, World.Environment.NORMAL);
-        ensureWorld(s.gameWorld, World.Environment.NORMAL);
-        ensureWorld(s.gameWorld + "_nether", World.Environment.NETHER);
-        ensureWorld(s.gameWorld + "_the_end", World.Environment.THE_END);
-    }
-
-    // ========== 后台构建 _next 世界 ==========
-
-    /**
-     * 后台异步预生成下一局的三个维度世界（{@code _next} / {@code _next_nether} / {@code _next_the_end}）。
-     *
-     * <p>用 {@code nextPreparing} 的 CAS 保证同一时刻只有一次预生成在进行。完成后会立即卸载这些世界以释放内存，
-     * 并置位 {@code nextReady}，等待 {@link #promoteWhenReady} 执行真正的切换。
-     *
-     * @param randomSeed 为真时为新世界生成随机种子，否则使用默认种子
-     */
-    public void prepareNextWorlds(Settings s, boolean randomSeed) {
-        if (!nextPreparing.compareAndSet(false, true)) {
-            return;
-        }
-        nextReady.set(false);
-        nextProgressPercent.set(0);
-
-        tasks.runTasksInSequence(2L,
-                () -> unloadIfLoaded(s.gameWorld + "_next", false),
-                () -> unloadIfLoaded(s.gameWorld + "_next_nether", false),
-                () -> unloadIfLoaded(s.gameWorld + "_next_the_end", false),
-                () -> {
-                    tasks.async(() -> {
-                        try {
-                            String base = s.gameWorld + "_next";
-                            deleteWorldFolder(base);
-                            deleteWorldFolder(base + "_nether");
-                            deleteWorldFolder(base + "_the_end");
-
-                            tasks.run(() -> {
-                                long seed = randomSeed ? ThreadLocalRandom.current().nextLong() : 0L;
-                                createNextWorldStep(s, base, seed, randomSeed);
-                            });
-
-                        } catch (Throwable ex) {
-                            ex.printStackTrace();
-                            nextPreparing.set(false);
-                        }
-                    });
-                }
-        );
-    }
-
-    private void createNextWorldStep(Settings s, String base, long seed, boolean randomSeed) {
-        tasks.runTasksInSequence(5L,
-                () -> createWorld(base, World.Environment.NORMAL, seed, randomSeed),
-                () -> createWorld(base + "_nether", World.Environment.NETHER, seed, randomSeed),
-                () -> createWorld(base + "_the_end", World.Environment.THE_END, seed, randomSeed),
-                () -> {
-                    World w = Bukkit.getWorld(base);
-                    if (w != null) {
-                        startChunkyJobOrThrow(w, s.worldPreloadRadiusBlocks, () -> onNextPreloadDone(base));
-                    } else {
-                        nextPreparing.set(false);
-                    }
-                }
-        );
-    }
-
-    // ========== 执行地图切换 (Promote) ==========
-
-    /**
-     * 将已预生成的 {@code _next} 世界提升为当前游戏世界。
-     *
-     * <p>若下一局已就绪则立即切换；否则启动一个轮询任务等待其就绪，最多等待 10 分钟
-     * （{@link #PROMOTE_TIMEOUT_TICKS}）后放弃。切换完成后回调 {@code onDone}。
-     */
-    public void promoteWhenReady(Settings s, Runnable onDone) {
-        if (nextReady.get()) {
-            doPromoteNow(s, onDone);
-            return;
-        }
-
-        // 取消上一个尚未结束的轮询任务
-        BukkitTask old = promoteTask.getAndSet(null);
-        if (old != null) tasks.cancel(old);
-
-        final int[] elapsedTicks = {0};
-        BukkitTask task = tasks.repeat(() -> {
-            elapsedTicks[0] += 40;
-            if (resetting.get()) {
-                BukkitTask t = promoteTask.getAndSet(null);
-                if (t != null) tasks.cancel(t);
-                return;
+        try {
+            WorldSwap files = new WorldSwap(dimensionsDir(), s);
+            List<Path> stale = files.recoverInterruptedSwapIfAny();
+            files.adoptExisting();
+            if (Bukkit.getWorld(s.lobbyWorld) == null) {
+                Objects.requireNonNull(Bukkit.createWorld(new WorldCreator(s.lobbyWorld)), "Lobby creation failed");
             }
-            if (elapsedTicks[0] >= PROMOTE_TIMEOUT_TICKS) {
-                log.severe("[Worlds] promoteWhenReady timed out after 10 minutes! Aborting.");
-                BukkitTask t = promoteTask.getAndSet(null);
-                if (t != null) tasks.cancel(t);
-                return;
-            }
-            if (nextReady.get()) {
-                BukkitTask t = promoteTask.getAndSet(null);
-                if (t != null) tasks.cancel(t);
-                doPromoteNow(s, onDone);
-            }
-        }, 40L, 40L);
-        promoteTask.set(task);
-        log.info("[Worlds] Waiting for next world generation to finalize...");
-    }
-
-    /** 立即执行切换：取消 Chunky 任务、卸载新旧世界，随后异步移动文件夹（{@link #startAsyncMove}）。 */
-    private void doPromoteNow(Settings s, Runnable onDone) {
-        if (!resetting.compareAndSet(false, true)) return;
-
-        tasks.runTasksInSequence(10L,
-                () -> cancelChunkyJobsForWorld(s.gameWorld + "_next"),
-
-                () -> unloadIfLoaded(s.gameWorld, false),
-                () -> unloadIfLoaded(s.gameWorld + "_nether", false),
-                () -> unloadIfLoaded(s.gameWorld + "_the_end", false),
-
-                () -> unloadIfLoaded(s.gameWorld + "_next", true),
-                () -> unloadIfLoaded(s.gameWorld + "_next_nether", true),
-                () -> unloadIfLoaded(s.gameWorld + "_next_the_end", true),
-
-                () -> startAsyncMove(s, onDone)
-        );
-    }
-
-    /** 在异步线程删除旧世界文件夹、把 {@code _next} 移动为正式名称，再回主线程重新加载并复位所有标志。 */
-    private void startAsyncMove(Settings s, Runnable onDone) {
-        tasks.async(() -> {
-            try {
-                String gw = s.gameWorld;
-                String nx = s.gameWorld + "_next";
-
-                deleteWorldFolder(gw); deleteWorldFolder(gw + "_nether"); deleteWorldFolder(gw + "_the_end");
-                moveWorldFolder(nx, gw); moveWorldFolder(nx + "_nether", gw + "_nether"); moveWorldFolder(nx + "_the_end", gw + "_the_end");
-
-                tasks.run(() -> {
-                    tasks.runTasksInSequence(3L,
-                            () -> ensureWorld(gw, World.Environment.NORMAL),
-                            () -> ensureWorld(gw + "_nether", World.Environment.NETHER),
-                            () -> ensureWorld(gw + "_the_end", World.Environment.THE_END),
-                            () -> {
-                                nextPreparing.set(false);
-                                nextReady.set(false);
-                                nextProgressPercent.set(100);
-                                resetting.set(false);
-                                safeRun(onDone);
-                                log.info("[Worlds] Promote finished.");
-                            }
-                    );
-                });
-            } catch (Throwable ex) {
-                ex.printStackTrace();
-                resetting.set(false);
-            }
-        });
-    }
-
-    // ---------- 内部工具 ----------
-    private void ensureWorld(String name, World.Environment env) {
-        if (Bukkit.getWorld(name) == null) {
-            createWorld(name, env, 0L, false);
+            World main = createWorld(s, s.gameWorld, World.Environment.NORMAL, seed(s.resetRandomSeedEachRound));
+            createWorld(s, s.gameWorld + "_nether", World.Environment.NETHER, main.getSeed());
+            createWorld(s, s.gameWorld + "_the_end", World.Environment.THE_END, main.getSeed());
+            cleanup(stale);
+        } catch (IOException ex) {
+            throw new UncheckedIOException("World recovery failed", ex);
         }
     }
 
-    private void moveWorldFolder(String fromName, String toName) throws IOException {
-        File container = Bukkit.getWorldContainer();
-        Path src = new File(container, fromName).toPath();
-        Path dst = new File(container, toName).toPath();
-        Files.move(src, dst, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-        log.info("[Worlds] Moved folder: " + fromName + " -> " + toName);
+    private World createWorld(Settings s, String name, World.Environment env, long seed) {
+        Path dir = WorldSwap.resolveSafeWorldDir(dimensionsDir(), name, s);
+        World world = Bukkit.getWorld(name);
+        if (world == null) world = Bukkit.createWorld(new WorldCreator(name).environment(env).seed(seed));
+        if (world == null || world.getEnvironment() != env || !world.getWorldFolder().toPath().toAbsolutePath().normalize().equals(dir)) {
+            throw new IllegalStateException("Unexpected dimension or directory: " + name);
+        }
+        try {
+            WorldSwap.mark(dir);
+        } catch (IOException ex) {
+            throw new UncheckedIOException(ex);
+        }
+        world.setDifficulty(s.gameDifficulty);
+        world.setAutoSave(true);
+        return world;
     }
 
-    private void unloadIfLoaded(String worldName, boolean save) {
+    private boolean unloadIfLoaded(String worldName, boolean save) {
         try {
             World w = Bukkit.getWorld(worldName);
-            if (w == null) return;
-            Bukkit.unloadWorld(w, save);
-        } catch (Throwable ex) {
-            log.warning("[Worlds] Unload error: " + worldName + " -> " + ex.getMessage());
+            if (w == null) return true;
+            Settings s = settingsProvider.get();
+            World lobby = Bukkit.getWorld(s.lobbyWorld);
+            for (var p : List.copyOf(w.getPlayers())) {
+                if (lobby == null || !p.teleport(s.getLobbySpawn(lobby)) || p.getWorld() != lobby) {
+                    log.severe("Emergency evacuation failed: " + p.getName() + " in " + worldName);
+                    return false;
+                }
+            }
+            if (w.getPlayers().isEmpty()) {
+                boolean ok = Bukkit.unloadWorld(w, save);
+                if (ok && Bukkit.getWorld(worldName) == null) return true;
+            }
+            log.severe("World still occupied or unload rejected: " + worldName);
+        } catch (RuntimeException ex) {
+            log.log(Level.SEVERE, "Unload failed: " + worldName, ex);
+        }
+        return false;
+    }
+
+    private void unload(String name, boolean save) {
+        if (!unloadIfLoaded(name, save)) throw new IllegalStateException("Cannot unload " + name);
+    }
+
+    private void requireUnloaded(String base) {
+        for (String suffix : WorldSwap.SUFFIXES) {
+            if (Bukkit.getWorld(base + suffix) != null) throw new IllegalStateException("Still loaded: " + base + suffix);
         }
     }
 
-    private void deleteWorldFolder(String worldName) throws IOException {
-        File container = Bukkit.getWorldContainer();
-        File dir = new File(container, worldName);
-        if (!dir.exists()) return;
-        Path root = dir.toPath();
-        Files.walkFileTree(root, new SimpleFileVisitor<>() {
-            @Override public @NonNull FileVisitResult visitFile(@NotNull Path file, @NotNull BasicFileAttributes attrs) {
-                try { Files.deleteIfExists(file); } catch (IOException ignored) {}
-                return FileVisitResult.CONTINUE;
-            }
-            @Override public @NonNull FileVisitResult postVisitDirectory(@NotNull Path d, IOException exc) {
-                try { Files.deleteIfExists(d); } catch (IOException ignored) {}
-                return FileVisitResult.CONTINUE;
-            }
-        });
-        log.info("[Worlds] Deleted folder: " + worldName);
+    public void prepareNextWorlds(Settings s, boolean randomSeed) {
+        if (stopped || nextPreparing || nextReady || resetting) return;
+        nextPreparing = true;
+        preparationError = null;
+        progress.set(0);
+        long id = ++generation;
+        nextSeed = seed(randomSeed);
+        String base = s.gameWorld + "_next";
+        tasks.runStepsFailFast(2L, ex -> preparationFailed(id, ex),
+                () -> unload(base, false),
+                () -> unload(base + "_nether", false),
+                () -> unload(base + "_the_end", false),
+                () -> {
+                    requireUnloaded(base);
+                    WorldSwap files = new WorldSwap(dimensionsDir(), s);
+                    tasks.async(() -> {
+                        try {
+                            if (stopped) return;
+                            files.clearNext();
+                            tasks.run(() -> createNext(s, base, id));
+                        } catch (Throwable ex) {
+                            tasks.run(() -> preparationFailed(id, ex));
+                        }
+                    });
+                });
     }
 
-    private void createWorld(String name, World.Environment env, long seed, boolean useSeed) {
-        try {
-            WorldCreator wc = new WorldCreator(name).environment(env);
-            wc.type(WorldType.NORMAL);
-            if (useSeed) wc.seed(seed);
-            World w = Bukkit.createWorld(wc);
-            if (w != null) {
-                try {
-                    w.setAutoSave(true);
-                    int cx = w.getSpawnLocation().getBlockX() >> 4;
-                    int cz = w.getSpawnLocation().getBlockZ() >> 4;
-                    w.setChunkForceLoaded(cx, cz, true);
-                } catch (Throwable ignored) {}
-                log.info("[Worlds] Created: " + name + " (" + env.name() + ")");
+    private void createNext(Settings s, String base, long id) {
+        if (!preparing(id)) return;
+        tasks.runStepsFailFast(5L, ex -> preparationFailed(id, ex),
+                () -> createWorld(s, base, World.Environment.NORMAL, nextSeed),
+                () -> createWorld(s, base + "_nether", World.Environment.NETHER, nextSeed),
+                () -> createWorld(s, base + "_the_end", World.Environment.THE_END, nextSeed),
+                () -> startPregen(base, s.worldPreloadRadiusBlocks, id));
+    }
+
+    private boolean preparing(long id) { return !stopped && nextPreparing && generation == id; }
+
+    private void preparationFailed(long id, Throwable ex) {
+        if (!preparing(id)) return;
+        cancelPregen();
+        preparationError = ex.toString();
+        nextReady = false;
+        nextPreparing = false;
+        log.log(Level.SEVERE, "Next world preparation failed", ex);
+    }
+
+    private record ActivePregen(String world, long generation) {}
+
+    private void startPregen(String world, int radius, long id) {
+        if (!preparing(id)) return;
+        if (radius > 0 && chunky == null && Bukkit.getPluginManager().isPluginEnabled("Chunky")) {
+            try {
+                chunky = ChunkyBridge.connect(this);
+            } catch (LinkageError unavailable) {
+                log.info("Chunky API unavailable: " + unavailable);
             }
-        } catch (Throwable ex) {
-            log.severe("[Worlds] Create world failed: " + name + " -> " + ex.getMessage());
+        }
+        if (radius <= 0 || chunky == null) {
+            log.info("Skipping Chunky pre-generation (disabled or service unavailable)");
+            onNextPreloadDone(world, id);
+            return;
+        }
+        ActivePregen job = new ActivePregen(world, id);
+        activePregen.set(job);
+        if (!chunky.start(world, radius)) {
+            activePregen.compareAndSet(job, null);
+            throw new IllegalStateException("Chunky refused task for " + world);
         }
     }
 
-    private void onNextPreloadDone(String baseName) {
-        World w = Bukkit.getWorld(baseName);
-        World wn = Bukkit.getWorld(baseName + "_nether");
-        World we = Bukkit.getWorld(baseName + "_the_end");
+    /** 隔离可选依赖。监听器只引用管理器，按当前任务和世界名路由。 */
+    private static final class ChunkyBridge {
+        private final ChunkyAPI api;
 
-        if (w != null) w.save();
-        if (wn != null) wn.save();
-        if (we != null) we.save();
+        static ChunkyBridge connect(GameWorldManager manager) {
+            ChunkyAPI api = Bukkit.getServicesManager().load(ChunkyAPI.class);
+            return api == null ? null : new ChunkyBridge(api, manager);
+        }
 
-        log.info("[Worlds] NEXT generation done. Unloading immediately to free RAM...");
+        private ChunkyBridge(ChunkyAPI api, GameWorldManager manager) {
+            this.api = api;
+            api.onGenerationProgress(event -> {
+                ActivePregen job = manager.activePregen.get();
+                if (job == null || !job.world().equalsIgnoreCase(event.world())) return;
+                int percent = Math.clamp(Math.round(event.progress()), 0, 100);
+                manager.progress.updateAndGet(old -> manager.activePregen.get() == job ? Math.max(old, percent) : old);
+            });
+            api.onGenerationComplete(event -> {
+                ActivePregen job = manager.activePregen.get();
+                if (job == null || !job.world().equalsIgnoreCase(event.world())) return;
+                manager.tasks.run(() -> {
+                    if (manager.activePregen.compareAndSet(job, null)) {
+                        manager.onNextPreloadDone(job.world(), job.generation());
+                    }
+                });
+            });
+        }
 
+        boolean start(String name, int radius) {
+            return api.startTask(name, "circle", 0, 0, radius, radius, "concentric");
+        }
+
+        void cancel(String name) {
+            if (api.isRunning(name)) api.cancelTask(name);
+        }
+    }
+
+    private void cancelPregen() {
+        ActivePregen job = activePregen.getAndSet(null);
+        if (job == null || chunky == null) return;
+        try { chunky.cancel(job.world()); }
+        catch (RuntimeException | LinkageError ex) { log.log(Level.WARNING, "Chunky cancellation failed", ex); }
+    }
+
+    private void onNextPreloadDone(String base, long id) {
         tasks.later(() -> {
-            unloadIfLoaded(baseName, true);
-            unloadIfLoaded(baseName + "_nether", true);
-            unloadIfLoaded(baseName + "_the_end", true);
-
-            nextProgressPercent.set(100);
-            nextReady.set(true);
-            nextPreparing.set(false);
+            if (!preparing(id)) return;
+            tasks.runStepsFailFast(2L, ex -> preparationFailed(id, ex),
+                    () -> unload(base, true),
+                    () -> unload(base + "_nether", true),
+                    () -> unload(base + "_the_end", true),
+                    () -> {
+                        if (!preparing(id)) return;
+                        requireUnloaded(base);
+                        progress.set(100);
+                        nextReady = true;
+                        nextPreparing = false;
+                    });
         }, 40L);
     }
 
-    private void safeRun(Runnable r) { if (r != null) try { r.run(); } catch (Throwable ignored) {} }
-
-    // ---------- Chunky API 封装 ----------
-
-    private ChunkyAPI loadChunkyAPIOrThrow() {
-        ChunkyAPI api = Bukkit.getServer().getServicesManager().load(ChunkyAPI.class);
-        if (api == null) throw new IllegalStateException("ChunkyAPI service not found or not enabled.");
-        return api;
+    public void promoteWhenReady(Settings s, Runnable onDone) {
+        promoteWhenReady(s, onDone, reason -> log.severe("Promote failed: " + reason));
     }
 
-    private void startChunkyJobOrThrow(World world, int radiusBlocks, Runnable onComplete) {
-        ChunkyAPI chunky = loadChunkyAPIOrThrow();
-        final String worldName = world.getName();
-        final int r = Math.max(0, radiusBlocks);
-
-        // 递增 generation ID；旧回调持有旧 ID，触发时会跳过
-        final int thisGeneration = generationId.incrementAndGet();
-
-        boolean started = chunky.startTask(worldName, "circle", 0.0, 0.0, r, r, "concentric");
-        if (!started) throw new IllegalStateException("Chunky startTask returned false for world " + worldName);
-
-        chunky.onGenerationProgress((GenerationProgressEvent ev) -> {
-            if (generationId.get() != thisGeneration) return;
-            if (!worldName.equalsIgnoreCase(ev.world())) return;
-            int pct = Math.clamp(Math.round(ev.progress()), 0, 100);
-            if (pct > nextProgressPercent.get()) nextProgressPercent.set(pct);
-        });
-
-        chunky.onGenerationComplete((GenerationCompleteEvent ev) -> {
-            if (generationId.get() != thisGeneration) return;
-            if (!worldName.equalsIgnoreCase(ev.world())) return;
-            tasks.run(() -> {
-                try { world.save(); } catch (Throwable ignored) {}
-                safeRun(onComplete);
-            });
-        });
-    }
-
-    private void cancelChunkyJobsForWorld(String worldName) {
-        try {
-            ChunkyAPI chunky = loadChunkyAPIOrThrow();
-            if (chunky.isRunning(worldName)) {
-                chunky.cancelTask(worldName);
+    public void promoteWhenReady(Settings s, Runnable onDone, Consumer<String> onFailure) {
+        if (stopped || resetting) {
+            onFailure.accept("World manager stopped or already resetting");
+            return;
+        }
+        resetting = true;
+        if (nextReady) {
+            promote(s, onDone, onFailure);
+            return;
+        }
+        int[] elapsed = {0};
+        promoteTask = tasks.repeat(() -> {
+            if (nextReady) {
+                tasks.cancel(promoteTask);
+                promoteTask = null;
+                promote(s, onDone, onFailure);
+            } else if (preparationError != null) {
+                fail(onFailure, new IllegalStateException(preparationError));
+            } else if ((elapsed[0] += 20) >= PROMOTE_TIMEOUT_TICKS) {
+                var timeout = new IllegalStateException("World preparation timed out after 10 minutes");
+                preparationFailed(generation, timeout);
+                fail(onFailure, timeout);
             }
-        } catch (Throwable ignored) {}
+        }, 20L, 20L);
+    }
+
+    private void fail(Consumer<String> onFailure, Throwable ex) {
+        if (stopped || !resetting) return;
+        tasks.cancel(promoteTask);
+        promoteTask = null;
+        resetting = false;
+        log.log(Level.SEVERE, "World promotion failed", ex);
+        onFailure.accept(ex.toString());
+    }
+
+    private void promote(Settings s, Runnable onDone, Consumer<String> onFailure) {
+        String active = s.gameWorld, next = active + "_next";
+        tasks.runStepsFailFast(3L, ex -> fail(onFailure, ex),
+                () -> unload(active, true),
+                () -> unload(active + "_nether", true),
+                () -> unload(active + "_the_end", true),
+                () -> unload(next, true),
+                () -> unload(next + "_nether", true),
+                () -> unload(next + "_the_end", true),
+                () -> {
+                    requireUnloaded(active);
+                    requireUnloaded(next);
+                    if (pendingBackups != null) {
+                        loadPromoted(s, onDone, onFailure);
+                        return;
+                    }
+                    WorldSwap files = new WorldSwap(dimensionsDir(), s);
+                    tasks.async(() -> {
+                        try {
+                            if (stopped) return;
+                            List<Path> backups = files.promote();
+                            tasks.run(() -> {
+                                pendingBackups = backups;
+                                loadPromoted(s, onDone, onFailure);
+                            });
+                        } catch (Throwable ex) {
+                            tasks.run(() -> {
+                                nextReady = false;
+                                fail(onFailure, ex);
+                            });
+                        }
+                    });
+                });
+    }
+
+    private void loadPromoted(Settings s, Runnable onDone, Consumer<String> onFailure) {
+        String base = s.gameWorld;
+        tasks.runStepsFailFast(3L, ex -> fail(onFailure, ex),
+                () -> createWorld(s, base, World.Environment.NORMAL, nextSeed),
+                () -> createWorld(s, base + "_nether", World.Environment.NETHER, nextSeed),
+                () -> createWorld(s, base + "_the_end", World.Environment.THE_END, nextSeed),
+                () -> {
+                    for (String suffix : WorldSwap.SUFFIXES) {
+                        World world = Bukkit.getWorld(base + suffix);
+                        if (world == null || world.getSeed() != nextSeed) {
+                            throw new IllegalStateException("Invalid promoted world: " + base + suffix);
+                        }
+                    }
+                    List<Path> backups = pendingBackups;
+                    pendingBackups = null;
+                    resetting = false;
+                    nextReady = false;
+                    progress.set(100);
+                    try { onDone.run(); }
+                    finally { cleanup(backups); }
+                });
+    }
+
+    private void cleanup(List<Path> backups) {
+        if (backups.isEmpty()) return;
+        tasks.async(() -> {
+            for (Path dir : backups) {
+                try { WorldSwap.deleteWorldFolder(dir); }
+                catch (IOException | RuntimeException ex) { log.log(Level.WARNING, "Backup retained: " + dir, ex); }
+            }
+        });
+    }
+
+    public void shutdown() {
+        stopped = true;
+        tasks.cancel(promoteTask);
+        cancelPregen();
+        nextPreparing = false;
+        resetting = false;
     }
 }
